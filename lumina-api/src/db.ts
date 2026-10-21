@@ -83,6 +83,8 @@ const SCHEMA = [
     format      TEXT NOT NULL DEFAULT 'openai',
     ciphertext  TEXT NOT NULL,
     greeting    TEXT NOT NULL DEFAULT '',
+    manage_hash TEXT,
+    expires_at  TEXT,
     created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
   )`,
   `CREATE INDEX IF NOT EXISTS idx_logs_user ON chat_logs(user_id, created_at)`,
@@ -102,6 +104,13 @@ if (!logCols.some((c) => c.name === "care")) {
 const userCols = db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>;
 if (!userCols.some((c) => c.name === "embed_preset_id")) {
   run("ALTER TABLE users ADD COLUMN embed_preset_id TEXT");
+}
+const embedCols = db.prepare("PRAGMA table_info(embeds)").all() as Array<{ name: string }>;
+if (embedCols.length > 0 && !embedCols.some((c) => c.name === "manage_hash")) {
+  run("ALTER TABLE embeds ADD COLUMN manage_hash TEXT");
+}
+if (embedCols.length > 0 && !embedCols.some((c) => c.name === "expires_at")) {
+  run("ALTER TABLE embeds ADD COLUMN expires_at TEXT");
 }
 
 /** 今日日期（UTC，yyyy-mm-dd）。互助配额按 UTC 日清零，简单且一致。 */
@@ -127,6 +136,8 @@ export interface EmbedRow {
   format: string;
   ciphertext: string;
   greeting: string;
+  manage_hash: string | null;
+  expires_at: string | null;
   created_at: string;
 }
 
@@ -183,8 +194,19 @@ export function setUserEmbedPreset(userId: number, presetId: string | null): voi
 
 export function createEmbed(e: Omit<EmbedRow, "created_at">): EmbedRow {
   db.prepare(
-    "INSERT INTO embeds (id, label, provider, model, base_url, format, ciphertext, greeting) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-  ).run(e.id, e.label, e.provider, e.model, e.base_url, e.format, e.ciphertext, e.greeting);
+    "INSERT INTO embeds (id, label, provider, model, base_url, format, ciphertext, greeting, manage_hash, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  ).run(
+    e.id,
+    e.label,
+    e.provider,
+    e.model,
+    e.base_url,
+    e.format,
+    e.ciphertext,
+    e.greeting,
+    e.manage_hash,
+    e.expires_at,
+  );
   return getEmbed(e.id)!;
 }
 
@@ -192,8 +214,39 @@ export function getEmbed(id: string): EmbedRow | undefined {
   return db.prepare("SELECT * FROM embeds WHERE id = ?").get(id) as EmbedRow | undefined;
 }
 
+/** 过期的临时预设视为不存在（惰性淘汰）。 */
+export function getEmbedLive(id: string): EmbedRow | undefined {
+  const e = getEmbed(id);
+  if (!e) return undefined;
+  if (e.expires_at && new Date(e.expires_at).getTime() <= Date.now()) return undefined;
+  return e;
+}
+
 export function listEmbeds(): EmbedRow[] {
   return db.prepare("SELECT * FROM embeds ORDER BY created_at DESC").all() as unknown as EmbedRow[];
+}
+
+export function countLiveEmbeds(): number {
+  // 只统计匿名临时预设（admin 创建的永久预设不受临时上限约束）
+  const row = db
+    .prepare("SELECT COUNT(*) AS n FROM embeds WHERE expires_at IS NOT NULL AND expires_at > ?")
+    .get(new Date().toISOString()) as { n: number };
+  return row.n;
+}
+
+/** 物理删除已过期的临时预设（定期调用）。 */
+export function purgeExpiredEmbeds(): number {
+  const r = db
+    .prepare("DELETE FROM embeds WHERE expires_at IS NOT NULL AND expires_at <= ?")
+    .run(new Date().toISOString());
+  return Number(r.changes);
+}
+
+export function findEmbedIdByManageHash(hash: string): string | null {
+  const row = db
+    .prepare("SELECT id FROM embeds WHERE manage_hash = ?")
+    .get(hash) as { id: string } | undefined;
+  return row?.id ?? null;
 }
 
 export function deleteEmbed(id: string): void {

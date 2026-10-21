@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { Hono } from "hono";
 import type { Env } from "../src/env.js";
+import { db } from "../src/db.js";
 
 let app: Hono<Env>;
 const ADMIN = { authorization: "Bearer test-admin-token" };
@@ -32,6 +33,7 @@ interface Envelope<T> {
 
 let presetId = "";
 let visitorToken = "";
+const tempIds: Array<{ id: string; manageToken: string }> = [];
 
 beforeAll(async () => {
   const { buildApp } = await import("../src/app.js");
@@ -189,5 +191,97 @@ describe("嵌入预设", () => {
       ADMIN,
     );
     expect(res.status).toBe(400);
+  });
+});
+
+describe("匿名临时预设", () => {
+  beforeAll(() => {
+    // 清掉此前运行遗留的临时预设，保证上限用例的算数成立
+    db.prepare("DELETE FROM embeds WHERE expires_at IS NOT NULL").run();
+  });
+
+  it("无鉴权创建：返回 id + 一次性 manageToken + 过期时间", async () => {
+    const res = await api("POST", "/api/v1/embeds/temp", {
+      provider: "mock",
+      label: "临时站点",
+      greeting: "临时陪你一会儿。",
+    });
+    expect(res.status).toBe(200);
+    const data = await json<
+      Envelope<{ id: string; manageToken: string; expiresAt: string; ttlHours: number }>
+    >(res);
+    expect(data.data.id).toMatch(/^emb_/);
+    expect(data.data.manageToken).toBeTruthy();
+    expect(data.data.ttlHours).toBeGreaterThan(0);
+    tempIds.push({ id: data.data.id, manageToken: data.data.manageToken });
+  });
+
+  it("临时预设可正常建会话与对话", async () => {
+    const first = tempIds[0]!;
+    const sess = await json<Envelope<{ token: string }>>(
+      await api("POST", `/api/v1/embeds/${first.id}/session`, { deviceId: `temp-${Date.now()}` }),
+    );
+    expect(sess.success).toBe(true);
+    const chat = await app.request("/api/v1/chat", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${sess.data.token}`,
+      },
+      body: JSON.stringify({ message: "在吗" }),
+    });
+    const data = await json<Envelope<{ source: string }>>(chat);
+    expect(data.data.source).toBe("mock");
+  });
+
+  it("manageToken 可以删除自己创建的预设；别人的不行", async () => {
+    const first = tempIds[0]!;
+    // 别的 token 删不了
+    const wrong = await api("DELETE", `/api/v1/embeds/${first.id}`, undefined, {
+      "x-embed-token": `wrong-${crypto.randomUUID()}`,
+    });
+    expect(wrong.status).toBe(401);
+    // 自己的 token 可以
+    const ok = await api("DELETE", `/api/v1/embeds/${first.id}`, undefined, {
+      "x-embed-token": first.manageToken,
+    });
+    expect(ok.status).toBe(200);
+    const gone = await json<Envelope<null>>(await api("GET", `/api/v1/embeds/${first.id}/config`));
+    expect(gone.success).toBe(false);
+  });
+
+  it("过期的临时预设视为不存在（惰性淘汰）", async () => {
+    const res = await api("POST", "/api/v1/embeds/temp", { provider: "mock" });
+    const created = await json<Envelope<{ id: string }>>(res);
+    // 直接把过期时间改到过去（模拟 TTL 流逝）
+    db.prepare("UPDATE embeds SET expires_at = '2000-01-01T00:00:00Z' WHERE id = ?").run(
+      created.data.id,
+    );
+    const cfg = await api("GET", `/api/v1/embeds/${created.data.id}/config`);
+    expect(cfg.status).toBe(404);
+    const sess = await api("POST", `/api/v1/embeds/${created.data.id}/session`, {
+      deviceId: `expired-${Date.now()}`,
+    });
+    expect(sess.status).toBe(404);
+  });
+
+  it("在场上限内可继续创建，超限被拒", async () => {
+    // 上限 3（LUMINA_EMBED_TEMP_LIMIT=3）：当前 live temp = 0，建满 3 个后第 4 个被拒
+    const ids: Array<{ id: string; manageToken: string }> = [];
+    for (let i = 0; i < 3; i++) {
+      const res = await api("POST", "/api/v1/embeds/temp", { provider: "mock" });
+      expect(res.status).toBe(200);
+      const data = await json<Envelope<{ id: string; manageToken: string }>>(res);
+      ids.push(data.data);
+    }
+    const overflow = await api("POST", "/api/v1/embeds/temp", { provider: "mock" });
+    expect(overflow.status).toBe(429);
+
+    // 清理，给其他用例留出余量
+    for (const it of ids) {
+      await api("DELETE", `/api/v1/embeds/${it.id}`, undefined, {
+        "x-embed-token": it.manageToken,
+      });
+    }
   });
 });

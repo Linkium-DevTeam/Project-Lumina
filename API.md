@@ -204,6 +204,19 @@ curl http://localhost:8787/api/v1/embeds -H "Authorization: Bearer $LUMINA_ADMIN
 curl -X DELETE http://localhost:8787/api/v1/embeds/emb_xxxx -H "Authorization: Bearer $LUMINA_ADMIN_TOKEN"
 ```
 
+**匿名临时预设**（无鉴权；TTL 过期自动失效，惰性淘汰 + 每小时物理清理）：
+
+```bash
+curl -X POST http://localhost:8787/api/v1/embeds/temp \
+  -H "Content-Type: application/json" \
+  -d '{"provider":"deepseek","apiKey":"sk-xxx","label":"临时站点"}'
+# → {"id":"emb_xxx","manageToken":"…","expiresAt":"…","ttlHours":24}
+```
+
+- TTL `LUMINA_EMBED_TEMP_TTL_HOURS`（默认 24，设 0 关闭匿名通道）；在场上限 `LUMINA_EMBED_TEMP_LIMIT`（默认 50）
+- 过期后 config/session 一律 404；物理清理每小时一次
+- `manageToken` 仅可删除自己创建的预设：`curl -X DELETE .../embeds/:id -H "x-embed-token: <manageToken>"`
+
 **公开接口**（无鉴权；响应永不含密钥字段）：
 
 ```bash

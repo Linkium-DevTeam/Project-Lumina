@@ -14,9 +14,13 @@ interface EmbedConfig {
 }
 
 /** 读取宿主页传来的查询参数。 */
-function queryParams(): { config: string; origin: string } {
+function queryParams(): { config: string; origin: string; isPopup: boolean } {
   const q = new URLSearchParams(location.search);
-  return { config: q.get("config") ?? "", origin: q.get("origin") ?? "" };
+  return {
+    config: q.get("config") ?? "",
+    origin: q.get("origin") ?? "",
+    isPopup: q.get("mode") === "popup",
+  };
 }
 
 /** 通知宿主加载器调整 iframe 尺寸（收起 = 气泡，展开 = 面板）。 */
@@ -31,7 +35,7 @@ export default function EmbedApp() {
   const [booted, setBooted] = useState(false);
   const [failed, setFailed] = useState("");
   const [preset, setPreset] = useState<EmbedConfig | null>(null);
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(() => queryParams().isPopup); // popup 直接满窗展开
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [mood, setMood] = useState<Mood | null>(null);
   const [orbState, setOrbState] = useState<OrbState>("idle");
@@ -41,10 +45,19 @@ export default function EmbedApp() {
   const speechHandleRef = useRef<SpeakHandle | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const pendingAutoReadRef = useRef<string | null>(null);
+  const isPopup = queryParams().isPopup;
 
-  const toggle = useCallback((next?: boolean) => {
-    setOpen((prev) => (next ?? !prev));
-  }, []);
+  const toggle = useCallback(
+    (next?: boolean) => {
+      if (isPopup) {
+        // 弹窗模式的"收起"就是关闭窗口（脚本打开的窗口可直接关闭）
+        window.close();
+        return;
+      }
+      setOpen((prev) => (next ?? !prev));
+    },
+    [isPopup],
+  );
 
   // 展开/收起 → 通知宿主加载器调整 iframe 尺寸；收起时停掉朗读
   useEffect(() => {

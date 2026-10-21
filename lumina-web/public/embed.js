@@ -4,17 +4,20 @@
  * 用法（宿主页面一行）：
  *   <script src="https://你的-lumina-域名/embed.js"
  *           data-config="emb_xxxxxxxx"
+ *           data-mode="bubble"   ← 或 "badge"（仅一枚小按钮，点击弹出独立聊天小窗）
  *           data-side="right"
  *           defer></script>
  *
  * 参数：
- *   data-config  必填。嵌入预设 ID（站点主在 Lumina 服务端用管理 API 创建）
+ *   data-config  必填。嵌入预设 ID（站点主在 Lumina 服务端创建，匿名临时预设亦可）
  *   data-server  选填。Lumina 服务地址，默认取本脚本所在域名
  *   data-side    选填。left / right（默认 right）
+ *   data-label   选填。badge 模式按钮文字（默认「微光」）
+ *   data-mode    选填。bubble（默认，iframe 气泡）/ badge（纯按钮 + 弹窗）
  *
- * 实现形态：注入一个 iframe 指向 Lumina 的 /embed.html。
- * 收起时 iframe 只有气泡大小（88×88），展开后通过 postMessage 调整尺寸，
- * 不遮挡宿主页面的其余区域；所有 UI 与请求都在 Lumina 域内完成。
+ * bubble：注入 iframe，收起时 88×88 气泡、展开 404×668 面板（postMessage 切换）。
+ * badge ：页面上只有一枚 shadow DOM 胶囊按钮，零 iframe；点击弹出独立聊天小窗，
+ *         不占宿主页面任何空间，弹窗内的身份与历史按宿主站点隔离存储。
  */
 (function () {
   "use strict";
@@ -38,11 +41,66 @@
   var server = (attr("server", "") || script.src.replace(/\/embed\.js.*$/, "")).replace(/\/+$/, "");
   var configId = attr("config", "");
   var side = attr("side", "right") === "left" ? "left" : "right";
+  var mode = attr("mode", "bubble") === "badge" ? "badge" : "bubble";
   if (!configId) {
     console.warn("[lumina] 缺少 data-config（嵌入预设 ID），组件未加载");
     return;
   }
 
+  function popupUrl() {
+    return (
+      server +
+      "/embed.html?config=" +
+      encodeURIComponent(configId) +
+      "&mode=popup&site=" +
+      encodeURIComponent(location.origin)
+    );
+  }
+
+  // ── badge 模式：纯 DOM 胶囊按钮，点击弹出独立小窗 ──
+  if (mode === "badge") {
+    var host = document.createElement("div");
+    host.style.cssText =
+      "position:fixed;bottom:16px;" + side + ":16px;z-index:2147483000;line-height:0;";
+    var shadow = host.attachShadow({ mode: "open" });
+    shadow.innerHTML =
+      '<style>' +
+      '.lumi-btn{display:inline-flex;align-items:center;gap:7px;padding:9px 16px;border:1px solid rgba(255,255,255,.12);' +
+      'border-radius:19px;background:#0f1218;cursor:pointer;font:500 13px/1 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;' +
+      'color:rgba(255,255,255,.85);box-shadow:0 6px 22px rgba(0,0,0,.35);transition:transform .18s ease,box-shadow .18s ease;}' +
+      '.lumi-btn:hover{transform:translateY(-2px);box-shadow:0 10px 30px rgba(78,143,168,.45);}' +
+      '.lumi-dot{width:11px;height:11px;border-radius:50%;' +
+      'background:radial-gradient(circle at 38% 32%,rgba(255,255,255,.95) 0%,#5ea3ba 42%,rgba(11,13,18,.9) 100%);' +
+      'box-shadow:0 0 9px rgba(94,163,186,.85);animation:lumi-breathe 4.6s ease-in-out infinite;}' +
+      '@keyframes lumi-breathe{0%,100%{transform:scale(.9);opacity:.85}50%{transform:scale(1.12);opacity:1}}' +
+      "</style>" +
+      '<button class="lumi-btn" aria-label="和微光说说话"><span class="lumi-dot"></span><span>' +
+      attr("label", "微光") +
+      "</span></button>";
+    var badgeBtn = shadow.querySelector("button");
+    badgeBtn.addEventListener("click", function () {
+      var w = 432;
+      var h = 742;
+      var left = Math.max(8, (window.innerWidth - w) / 2) + (side === "left" ? -160 : 160);
+      var top = Math.max(8, (window.innerHeight - h) / 2);
+      window.open(
+        popupUrl(),
+        "lumina-chat",
+        "popup=yes,width=" +
+          w +
+          ",height=" +
+          h +
+          ",left=" +
+          Math.round(left) +
+          ",top=" +
+          Math.round(top),
+      );
+    });
+    document.body.appendChild(host);
+    return;
+  }
+
+  // ── bubble 模式：iframe 气泡 ↔ 面板 ──
   var OPEN_W = 404;
   var OPEN_H = 668;
   var BUBBLE = 88;

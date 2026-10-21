@@ -51,9 +51,24 @@ npx @linkium-devteam/lumina-api
 
 ## 嵌入到任何网站
 
-Lumina 可以作为聊天组件嵌入任意网页——访客零注册，右下角一颗会呼吸的光球。
+Lumina 可以作为聊天组件嵌入任意网页——访客零注册，两种形态任选：
 
-**站点主：创建一个嵌入预设**（模型配置存服务端，Key 加密，永不下发到页面）：
+- **bubble**（默认）：右下角一颗会呼吸的光球气泡，点开就地展开对话面板
+- **badge**：页面上只有一枚小胶囊按钮（零 iframe），点击弹出独立聊天小窗，不占页面空间
+
+**方式 A：匿名临时预设（无需任何令牌，立即可用）**
+
+```bash
+curl -X POST https://你的-lumina/api/v1/embeds/temp \
+  -H "Content-Type: application/json" \
+  -d '{"provider":"deepseek","apiKey":"sk-xxx","label":"我的博客"}'
+# → {"id":"emb_xxx","manageToken":"…","expiresAt":"…","ttlHours":24}
+```
+
+临时预设默认 24 小时自动失效（`LUMINA_EMBED_TEMP_TTL_HOURS`，设 0 关闭匿名通道），
+在场上限 `LUMINA_EMBED_TEMP_LIMIT`（默认 50）。`manageToken` 可随时删除自己的预设。
+
+**方式 B：正式预设（管理令牌，长期有效）**
 
 ```bash
 curl -X POST https://你的-lumina/api/v1/embeds \
@@ -61,17 +76,17 @@ curl -X POST https://你的-lumina/api/v1/embeds \
   -H "Content-Type: application/json" \
   -d '{"provider":"deepseek","model":"deepseek-chat","apiKey":"sk-xxx",
        "label":"我的博客","greeting":"晚上好，我是这个网站的倾听伙伴。"}'
-# → {"id":"emb_xxxxxxxx", ...}
 ```
 
-**宿主页面：一行脚本接入**：
+**宿主页面：一行脚本接入**（`data-mode` 选 `bubble`/`badge`）：
 
 ```html
-<script src="https://你的-lumina/embed.js" data-config="emb_xxxxxxxx" defer></script>
+<script src="https://你的-lumina/embed.js" data-config="emb_xxxxxxxx" data-mode="badge" defer></script>
 ```
 
-- 参数：`data-config`（预设 ID，必填）、`data-server`（服务地址，默认同脚本域名）、`data-side`（`left`/`right`）
-- 访客点气泡展开对话，历史按站点隔离存储；支持流式回复、情绪光球、救助卡片、朗读
+- 参数：`data-config`（预设 ID，必填）、`data-server`（服务地址，默认同脚本域名）、
+  `data-side`（`left`/`right`）、`data-mode`（`bubble`/`badge`）、`data-label`（badge 文字）
+- 访客身份与历史按宿主站点隔离（iframe 分区 / 弹窗命名空间）；支持流式回复、情绪光球、救助卡片、朗读
 - 嵌入会话只走预设的模型（路由强制），享有与主站相同的每访客限流与全局 IP 限流
 
 ## 发布（CI/CD）

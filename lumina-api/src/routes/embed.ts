@@ -1,17 +1,21 @@
 import { Hono } from "hono";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { config, providerDefault } from "../config.js";
 import {
+  countLiveEmbeds,
   createEmbed,
   deleteEmbed,
+  findEmbedIdByManageHash,
   getEmbed,
+  getEmbedLive,
   createUser,
   getUserByDevice,
   listEmbeds,
+  purgeExpiredEmbeds,
   setUserEmbedPreset,
 } from "../db.js";
 import { encryptSecret, issueToken, newDeviceId } from "../crypto.js";
-import { Errors } from "../errors.js";
+import { BizError, Errors } from "../errors.js";
 import { isApiFormat, validateUpstreamUrl } from "../provider.js";
 import type { Env } from "../env.js";
 
@@ -19,19 +23,26 @@ import type { Env } from "../env.js";
  * 嵌入预设：站点主在服务端登记模型配置（Key 加密存放，永不出服务端），
  * 宿主页面只需一行 <script data-config="预设ID"> 即可接入。
  *
- * 管理接口  POST/GET/DELETE /api/v1/embeds      （Bearer LUMINA_ADMIN_TOKEN）
- * 公开接口  GET  /api/v1/embeds/:id/config      （仅公开字段，无 Key）
- * 访客会话  POST /api/v1/embeds/:id/session     （匿名访客注册并绑定预设）
+ * 管理接口    POST/GET/DELETE /api/v1/embeds        （Bearer LUMINA_ADMIN_TOKEN）
+ * 匿名临时    POST /api/v1/embeds/temp              （无鉴权；TTL 过期自动失效，
+ *                                                    数量上限保护；返回一次性
+ *                                                    manageToken 可删除自己创建的预设）
+ * 公开接口    GET  /api/v1/embeds/:id/config        （仅公开字段，无 Key）
+ * 访客会话    POST /api/v1/embeds/:id/session       （匿名访客注册并绑定预设）
  */
 export const embedRoutes = new Hono<Env>();
 
-async function adminAuth(c: import("hono").Context<Env>, next: () => Promise<void>) {
+function isAdmin(c: import("hono").Context<Env>): boolean {
   const token = (c.req.header("authorization") ?? "").replace(/^Bearer\s+/i, "");
-  if (!config.adminToken || !token || token !== config.adminToken) {
-    throw Errors.unauthorized("需要 LUMINA_ADMIN_TOKEN");
-  }
-  await next();
+  return !!config.adminToken && !!token && token === config.adminToken;
 }
+
+const hashToken = (t: string) => createHash("sha256").update(t).digest("hex");
+
+// 定期物理清理过期临时预设（模块加载即清一次，之后每小时）
+purgeExpiredEmbeds();
+const purgeTimer = setInterval(purgeExpiredEmbeds, 3_600_000);
+purgeTimer.unref?.();
 
 function publicView(e: {
   id: string;
@@ -50,11 +61,17 @@ function publicView(e: {
   };
 }
 
-// ── 管理接口 ──
+interface PresetInput {
+  provider: string;
+  model: string;
+  baseUrl: string | null;
+  format: string;
+  apiKey: string;
+  label: string;
+  greeting: string;
+}
 
-embedRoutes.post("/", adminAuth, async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-
+function validatePreset(body: Record<string, unknown>): PresetInput {
   const provider = typeof body.provider === "string" ? body.provider : "";
   if (!/^[a-z0-9_-]{1,32}$/.test(provider)) throw Errors.badRequest("provider 非法");
   if (provider !== "custom" && provider !== "mock" && !providerDefault(provider)) {
@@ -84,22 +101,34 @@ embedRoutes.post("/", adminAuth, async (c) => {
 
   const label = typeof body.label === "string" ? body.label.slice(0, 40) : "";
   const greeting = typeof body.greeting === "string" ? body.greeting.slice(0, 200) : "";
+  return { provider, model, baseUrl, format, apiKey, label, greeting };
+}
+
+// ── 管理接口 ──
+
+embedRoutes.post("/", async (c) => {
+  if (!isAdmin(c)) throw Errors.unauthorized("需要 LUMINA_ADMIN_TOKEN");
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const input = validatePreset(body);
 
   const id = `emb_${randomBytes(6).toString("base64url")}`;
   const created = createEmbed({
     id,
-    label,
-    provider,
-    model,
-    base_url: baseUrl,
-    format,
-    ciphertext: encryptSecret(apiKey || "mock"),
-    greeting,
+    label: input.label,
+    provider: input.provider,
+    model: input.model,
+    base_url: input.baseUrl,
+    format: input.format,
+    ciphertext: encryptSecret(input.apiKey || "mock"),
+    greeting: input.greeting,
+    manage_hash: null,
+    expires_at: null,
   });
   return c.json({ success: true, code: "OK", message: null, data: publicView(created) });
 });
 
-embedRoutes.get("/", adminAuth, (c) => {
+embedRoutes.get("/", async (c) => {
+  if (!isAdmin(c)) throw Errors.unauthorized("需要 LUMINA_ADMIN_TOKEN");
   return c.json({
     success: true,
     code: "OK",
@@ -108,24 +137,82 @@ embedRoutes.get("/", adminAuth, (c) => {
   });
 });
 
-embedRoutes.delete("/:id", adminAuth, (c) => {
+embedRoutes.delete("/:id", async (c) => {
   const id = c.req.param("id") ?? "";
-  if (!getEmbed(id)) throw Errors.notFound("预设不存在");
+  const embed = getEmbed(id);
+  if (!embed) throw Errors.notFound("预设不存在");
+
+  if (!isAdmin(c)) {
+    // 非管理员：可用创建时返回的一次性 manageToken 删除自己的预设
+    const token = c.req.header("x-embed-token") ?? "";
+    if (
+      !embed.manage_hash ||
+      !token ||
+      hashToken(token) !== embed.manage_hash
+    ) {
+      throw Errors.unauthorized("需要 LUMINA_ADMIN_TOKEN 或创建时返回的 manageToken");
+    }
+  }
   deleteEmbed(id);
   return c.json({ success: true, code: "OK", message: null, data: null });
+});
+
+// ── 匿名临时预设（无鉴权）──
+
+embedRoutes.post("/temp", async (c) => {
+  if (config.embedTempTtlHours <= 0) {
+    throw new BizError("FORBIDDEN", "本服务器未开放匿名临时嵌入", 403);
+  }
+  const live = countLiveEmbeds();
+  if (live >= config.embedTempLimit) {
+    throw new BizError("RATE_LIMITED", "临时嵌入预设已达上限，稍后再试", 429);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const input = validatePreset(body);
+
+  const id = `emb_${randomBytes(6).toString("base64url")}`;
+  const manageToken = randomBytes(18).toString("base64url");
+  const expiresAt = new Date(Date.now() + config.embedTempTtlHours * 3_600_000).toISOString();
+
+  createEmbed({
+    id,
+    label: input.label,
+    provider: input.provider,
+    model: input.model,
+    base_url: input.baseUrl,
+    format: input.format,
+    ciphertext: encryptSecret(input.apiKey || "mock"),
+    greeting: input.greeting,
+    manage_hash: hashToken(manageToken),
+    expires_at: expiresAt,
+  });
+  return c.json({
+    success: true,
+    code: "OK",
+    message: null,
+    data: {
+      id,
+      manageToken,
+      expiresAt,
+      ttlHours: config.embedTempTtlHours,
+      provider: input.provider,
+      providerLabel: providerDefault(input.provider)?.label ?? input.provider,
+      model: input.model,
+    },
+  });
 });
 
 // ── 公开接口 ──
 
 embedRoutes.get("/:id/config", (c) => {
-  const e = getEmbed(c.req.param("id"));
-  if (!e) throw Errors.notFound("嵌入配置不存在");
+  const e = getEmbedLive(c.req.param("id") ?? "");
+  if (!e) throw Errors.notFound("嵌入配置不存在或已过期");
   return c.json({ success: true, code: "OK", message: null, data: publicView(e) });
 });
 
 embedRoutes.post("/:id/session", async (c) => {
-  const e = getEmbed(c.req.param("id"));
-  if (!e) throw Errors.notFound("嵌入配置不存在");
+  const e = getEmbedLive(c.req.param("id") ?? "");
+  if (!e) throw Errors.notFound("嵌入配置不存在或已过期");
 
   const body = (await c.req.json().catch(() => ({}))) as { deviceId?: unknown };
   const deviceId =

@@ -70,62 +70,63 @@ export interface ChatTurn {
 
 // ── 存储 ──
 
-const KEY_TOKEN = "lumina.token";
-const KEY_DEVICE = "lumina.device";
-const KEY_NICK = "lumina.nickname";
-const KEY_SERVER = "lumina.server";
-const KEY_AUTO_READ = "lumina.autoRead";
-const KEY_VOICE_MODE = "lumina.voiceMode";
-const KEY_VOICE_URI = "lumina.voiceURI";
+/**
+ * 存储命名空间：嵌入弹窗（window.open 的顶层窗口）无法被宿主站点分区，
+ * 用宿主 origin 做键后缀，让不同站点的 badge 弹窗各自持有独立身份与历史。
+ */
+let NS = "lumina";
 
 export const store = {
+  setNamespace(ns: string) {
+    NS = ns ? `lumina.${encodeURIComponent(ns)}` : "lumina";
+  },
   get token() {
-    return localStorage.getItem(KEY_TOKEN) ?? "";
+    return localStorage.getItem(`${NS}.token`) ?? "";
   },
   set token(v: string) {
-    v ? localStorage.setItem(KEY_TOKEN, v) : localStorage.removeItem(KEY_TOKEN);
+    v ? localStorage.setItem(`${NS}.token`, v) : localStorage.removeItem(`${NS}.token`);
   },
   get deviceId() {
-    let id = localStorage.getItem(KEY_DEVICE);
+    let id = localStorage.getItem(`${NS}.device`);
     if (!id) {
       id = crypto.randomUUID();
-      localStorage.setItem(KEY_DEVICE, id);
+      localStorage.setItem(`${NS}.device`, id);
     }
     return id;
   },
   get nickname() {
-    return localStorage.getItem(KEY_NICK) ?? "";
+    return localStorage.getItem(`${NS}.nickname`) ?? "";
   },
   set nickname(v: string) {
-    localStorage.setItem(KEY_NICK, v);
+    localStorage.setItem(`${NS}.nickname`, v);
   },
   get server() {
-    return localStorage.getItem(KEY_SERVER) ?? "";
+    return localStorage.getItem("lumina.server") ?? "";
   },
   set server(v: string) {
-    v ? localStorage.setItem(KEY_SERVER, v) : localStorage.removeItem(KEY_SERVER);
+    v ? localStorage.setItem("lumina.server", v) : localStorage.removeItem("lumina.server");
   },
   get autoRead() {
-    return localStorage.getItem(KEY_AUTO_READ) === "1";
+    return localStorage.getItem(`${NS}.autoRead`) === "1";
   },
   set autoRead(v: boolean) {
-    localStorage.setItem(KEY_AUTO_READ, v ? "1" : "0");
+    localStorage.setItem(`${NS}.autoRead`, v ? "1" : "0");
   },
   get voiceMode(): "browser" | "server" {
-    return localStorage.getItem(KEY_VOICE_MODE) === "server" ? "server" : "browser";
+    return localStorage.getItem(`${NS}.voiceMode`) === "server" ? "server" : "browser";
   },
   set voiceMode(v: "browser" | "server") {
-    localStorage.setItem(KEY_VOICE_MODE, v);
+    localStorage.setItem(`${NS}.voiceMode`, v);
   },
   get voiceURI() {
-    return localStorage.getItem(KEY_VOICE_URI) ?? "";
+    return localStorage.getItem(`${NS}.voiceURI`) ?? "";
   },
   set voiceURI(v: string) {
-    v ? localStorage.setItem(KEY_VOICE_URI, v) : localStorage.removeItem(KEY_VOICE_URI);
+    v ? localStorage.setItem(`${NS}.voiceURI`, v) : localStorage.removeItem(`${NS}.voiceURI`);
   },
   clear() {
-    localStorage.removeItem(KEY_TOKEN);
-    localStorage.removeItem(KEY_NICK);
+    localStorage.removeItem(`${NS}.token`);
+    localStorage.removeItem(`${NS}.nickname`);
   },
 };
 

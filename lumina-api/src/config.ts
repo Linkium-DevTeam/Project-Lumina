@@ -109,6 +109,10 @@ export const config = {
   poolDailyLimit: Number(process.env.LUMINA_POOL_DAILY_LIMIT ?? 60),
   /** 嵌入预设管理令牌：设置后开放 POST/GET/DELETE /api/v1/embeds 管理接口 */
   adminToken: process.env.LUMINA_ADMIN_TOKEN || "",
+  /** 匿名临时预设：无需任何令牌即可创建，TTL 小时数（0 = 关闭匿名创建） */
+  embedTempTtlHours: Number(process.env.LUMINA_EMBED_TEMP_TTL_HOURS ?? 24),
+  /** 匿名临时预设同时在场的数量上限 */
+  embedTempLimit: Number(process.env.LUMINA_EMBED_TEMP_LIMIT ?? 50),
   /** 自托管者用 ollama/LM Studio 等本地模型时打开（默认严格禁止内网/环回上游） */
   allowPrivateUpstream: /^(1|true|yes)$/i.test(process.env.LUMINA_ALLOW_PRIVATE_UPSTREAM ?? ""),
 };
