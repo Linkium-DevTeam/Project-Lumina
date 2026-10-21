@@ -2,6 +2,7 @@ import { config } from "./config.js";
 import { decryptSecret } from "./crypto.js";
 import {
   bumpPoolUsage,
+  getEmbed,
   getPoolUsage,
   listKeys,
   listPoolKeys,
@@ -41,7 +42,7 @@ export interface Candidate {
   baseUrl: string;
   apiKey: string;
   format: ApiFormat;
-  source: "own" | "pool" | "mock";
+  source: "own" | "pool" | "embed" | "mock";
   keyId: number | null;
 }
 
@@ -49,6 +50,8 @@ export interface RouteContext {
   userId: number;
   aidMode: boolean;
   preferredProvider?: string | null;
+  /** 嵌入会话绑定的预设：存在时只走该预设的模型配置 */
+  embedPresetId?: string | null;
 }
 
 export interface RouteMeta {
@@ -63,10 +66,39 @@ export type RouteEvent =
   | { type: "delta"; text: string }
   | { type: "done"; usage: RouteMeta & { promptTokens: number; completionTokens: number } | null };
 
-/** 按协议构造候选链：自有 Key → 互助池 →（开发）mock。 */
+/** 按协议构造候选链：自有 Key → 互助池 →（开发）mock；嵌入会话只走预设。 */
 export function buildCandidates(ctx: RouteContext): Candidate[] {
   const day = today();
   const out: Candidate[] = [];
+
+  // 嵌入会话：唯一候选 = 预设的模型配置（Key 在服务端解密，永不下发）
+  if (ctx.embedPresetId) {
+    const e = getEmbed(ctx.embedPresetId);
+    if (e) {
+      const isMock = e.provider === "mock";
+      out.push({
+        provider: e.provider,
+        model: e.model,
+        baseUrl: isMock ? "" : resolveBaseUrl(e.provider, e.base_url),
+        apiKey: isMock ? "" : decryptSecret(e.ciphertext),
+        format: isApiFormat(e.format) ? e.format : "openai",
+        source: isMock ? "mock" : "embed",
+        keyId: null,
+      });
+    }
+    if (config.mock) {
+      out.push({
+        provider: "mock",
+        model: "lumina-mock",
+        baseUrl: "",
+        apiKey: "",
+        format: "openai",
+        source: "mock",
+        keyId: null,
+      });
+    }
+    return out;
+  }
 
   for (const k of listKeys(ctx.userId)) {
     if (k.status !== "private") continue;

@@ -49,9 +49,34 @@ npx @linkium-devteam/lumina-api
 
 > `LUMINA_MOCK=true` 是内置演示提供商：不配任何真实 Key 即可体验完整流程（注册 → 对话 → 情绪光球 → 互助池）。
 
+## 嵌入到任何网站
+
+Lumina 可以作为聊天组件嵌入任意网页——访客零注册，右下角一颗会呼吸的光球。
+
+**站点主：创建一个嵌入预设**（模型配置存服务端，Key 加密，永不下发到页面）：
+
+```bash
+curl -X POST https://你的-lumina/api/v1/embeds \
+  -H "Authorization: Bearer $LUMINA_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"provider":"deepseek","model":"deepseek-chat","apiKey":"sk-xxx",
+       "label":"我的博客","greeting":"晚上好，我是这个网站的倾听伙伴。"}'
+# → {"id":"emb_xxxxxxxx", ...}
+```
+
+**宿主页面：一行脚本接入**：
+
+```html
+<script src="https://你的-lumina/embed.js" data-config="emb_xxxxxxxx" defer></script>
+```
+
+- 参数：`data-config`（预设 ID，必填）、`data-server`（服务地址，默认同脚本域名）、`data-side`（`left`/`right`）
+- 访客点气泡展开对话，历史按站点隔离存储；支持流式回复、情绪光球、救助卡片、朗读
+- 嵌入会话只走预设的模型（路由强制），享有与主站相同的每访客限流与全局 IP 限流
+
 ## 发布（CI/CD）
 
-- **push / PR** → CI：类型检查 + 44 测试 + 构建 + 服务启动冒烟
+- **push / PR** → CI：类型检查 + 53 测试 + 构建 + 服务启动冒烟
 - **打 `v*` 标签** → Release：同时发布 Docker 镜像到 GHCR 与 npm 包到 GitHub Packages（版本号随标签）
 
 ## 仓库结构

@@ -107,6 +107,8 @@ export const config = {
   mock: /^(1|true|yes)$/i.test(process.env.LUMINA_MOCK ?? ""),
   corsOrigin: process.env.LUMINA_CORS_ORIGIN || undefined,
   poolDailyLimit: Number(process.env.LUMINA_POOL_DAILY_LIMIT ?? 60),
+  /** 嵌入预设管理令牌：设置后开放 POST/GET/DELETE /api/v1/embeds 管理接口 */
+  adminToken: process.env.LUMINA_ADMIN_TOKEN || "",
   /** 自托管者用 ollama/LM Studio 等本地模型时打开（默认严格禁止内网/环回上游） */
   allowPrivateUpstream: /^(1|true|yes)$/i.test(process.env.LUMINA_ALLOW_PRIVATE_UPSTREAM ?? ""),
 };

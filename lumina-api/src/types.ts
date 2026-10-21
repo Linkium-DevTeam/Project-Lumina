@@ -34,7 +34,7 @@ export interface CareInfo {
 }
 
 export type KeyStatus = "private" | "pool";
-export type RouteSource = "own" | "pool" | "mock";
+export type RouteSource = "own" | "pool" | "embed" | "mock";
 
 export interface KeyDto {
   id: number;

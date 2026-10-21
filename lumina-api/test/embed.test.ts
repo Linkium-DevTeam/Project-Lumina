@@ -1,0 +1,193 @@
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import type { Hono } from "hono";
+import type { Env } from "../src/env.js";
+
+let app: Hono<Env>;
+const ADMIN = { authorization: "Bearer test-admin-token" };
+const deviceId = `embed-visitor-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+
+async function api(
+  method: string,
+  path: string,
+  body?: unknown,
+  headers: Record<string, string> = {},
+): Promise<Response> {
+  return app.request(path, {
+    method,
+    headers: { "content-type": "application/json", ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+async function json<T = unknown>(res: Response): Promise<T> {
+  return (await res.json()) as T;
+}
+
+interface Envelope<T> {
+  success: boolean;
+  code: string;
+  message: string | null;
+  data: T;
+}
+
+let presetId = "";
+let visitorToken = "";
+
+beforeAll(async () => {
+  const { buildApp } = await import("../src/app.js");
+  app = buildApp();
+});
+
+describe("嵌入预设", () => {
+  it("管理接口需要 admin token", async () => {
+    const res = await api("POST", "/api/v1/embeds", { provider: "mock" });
+    expect(res.status).toBe(401);
+    const res2 = await api("POST", "/api/v1/embeds", { provider: "mock" }, {
+      authorization: "Bearer wrong-token",
+    });
+    expect(res2.status).toBe(401);
+  });
+
+  it("创建预设（mock 提供商，演示场景）", async () => {
+    const res = await api(
+      "POST",
+      "/api/v1/embeds",
+      {
+        provider: "mock",
+        label: "示例站点",
+        greeting: "晚上好，我是这个网站的倾听伙伴。",
+      },
+      ADMIN,
+    );
+    const data = await json<Envelope<{ id: string; providerLabel: string }>>(res);
+    expect(data.success).toBe(true);
+    expect(data.data.id).toMatch(/^emb_/);
+    expect(data.data.providerLabel).toBeTruthy();
+    presetId = data.data.id;
+  });
+
+  it("公开 config 不含任何密钥字段", async () => {
+    const res = await api("GET", `/api/v1/embeds/${presetId}/config`);
+    expect(res.status).toBe(200);
+    const data = await json<Envelope<Record<string, unknown>>>(res);
+    expect(data.data.model).toBe("lumina-mock");
+    expect(data.data.greeting).toContain("倾听伙伴");
+    expect(JSON.stringify(data.data)).not.toContain("ciphertext");
+    expect(JSON.stringify(data.data)).not.toContain("apiKey");
+  });
+
+  it("访客会话：匿名注册并绑定预设", async () => {
+    const res = await api("POST", `/api/v1/embeds/${presetId}/session`, { deviceId });
+    const data = await json<Envelope<{ token: string; user: { id: number }; greeting: string }>>(res);
+    expect(data.success).toBe(true);
+    expect(data.data.token).toBeTruthy();
+    expect(data.data.greeting).toContain("倾听伙伴");
+    visitorToken = data.data.token;
+
+    // 会话身份可用
+    const me = await json<Envelope<{ user: { nickname: string } }>>(
+      await app.request("/api/v1/me", {
+        headers: { authorization: `Bearer ${visitorToken}` },
+      }),
+    );
+    expect(me.data.user.nickname).toBe("示例站点");
+  });
+
+  it("嵌入会话对话走预设：mock 预设标记为演示来源", async () => {
+    const res = await app.request("/api/v1/chat", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${visitorToken}`,
+      },
+      body: JSON.stringify({ message: "今天有点累，想找人说说话" }),
+    });
+    const data = await json<
+      Envelope<{ text: string; source: string; mood: { emotion: string } }>
+    >(res);
+    expect(data.success).toBe(true);
+    expect(data.data.source).toBe("mock"); // mock 预设即演示提供商
+    expect(data.data.text).not.toContain("[[mood]]");
+  });
+
+  it("真实提供商预设：source=embed，Key 仅在服务端解密并直连上游", async () => {
+    let capturedAuth = "";
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      (async (url: string | URL, init?: { headers?: Record<string, string> }) => {
+        capturedAuth = (init?.headers?.authorization ?? "") as string;
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: "嗯，我在。" } }] }),
+          { status: 200 },
+        );
+      }) as typeof fetch,
+    );
+    try {
+      const created = await json<Envelope<{ id: string }>>(
+        await api(
+          "POST",
+          "/api/v1/embeds",
+          {
+            provider: "custom",
+            baseUrl: "https://api.example.com/v1",
+            model: "some-model",
+            apiKey: `sk-embed-${crypto.randomUUID()}`,
+          },
+          ADMIN,
+        ),
+      );
+      const sess = await json<Envelope<{ token: string }>>(
+        await api("POST", `/api/v1/embeds/${created.data.id}/session`, {
+          deviceId: `embed-real-${Date.now()}`,
+        }),
+      );
+      const chat = await app.request("/api/v1/chat", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${sess.data.token}`,
+        },
+        body: JSON.stringify({ message: "在吗" }),
+      });
+      const data = await json<Envelope<{ source: string; text: string }>>(chat);
+      expect(data.success).toBe(true);
+      expect(data.data.source).toBe("embed");
+      expect(data.data.text).toBe("嗯，我在。");
+      // 预设密钥由服务端解密后直连上游，全程未出现在任何响应里
+      expect(capturedAuth).toMatch(/^Bearer sk-embed-/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("预设不可跨用途删除：删除后对话降级失败", async () => {
+    const res = await api("POST", "/api/v1/embeds", { provider: "mock" }, ADMIN);
+    const created = await json<Envelope<{ id: string }>>(res);
+    const del = await api("DELETE", `/api/v1/embeds/${created.data.id}`, undefined, ADMIN);
+    expect(del.status).toBe(200);
+
+    // 用一个已删除预设建会话 → 404
+    const res2 = await api("POST", `/api/v1/embeds/${created.data.id}/session`, {
+      deviceId: `gone-${Date.now()}`,
+    });
+    expect(res2.status).toBe(404);
+  });
+
+  it("列表返回全部预设（无密钥字段）", async () => {
+    const res = await api("GET", "/api/v1/embeds", undefined, ADMIN);
+    const data = await json<Envelope<{ embeds: Array<{ id: string }> }>>(res);
+    expect(data.data.embeds.length).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(data.data)).not.toContain("ciphertext");
+  });
+
+  it("内网上游 baseUrl 被 SSRF 防护拒绝", async () => {
+    const res = await api(
+      "POST",
+      "/api/v1/embeds",
+      { provider: "custom", baseUrl: "http://192.168.1.4/v1", model: "m", apiKey: `sk-${crypto.randomUUID()}` },
+      ADMIN,
+    );
+    expect(res.status).toBe(400);
+  });
+});

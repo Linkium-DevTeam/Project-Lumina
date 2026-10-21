@@ -9,7 +9,7 @@ export class BizError extends Error {
 }
 
 export const Errors = {
-  unauthorized: () => new BizError("UNAUTHORIZED", "请先登录", 401),
+  unauthorized: (msg = "请先登录") => new BizError("UNAUTHORIZED", msg, 401),
   forbidden: (msg = "没有权限") => new BizError("FORBIDDEN", msg, 403),
   notFound: (msg = "资源不存在") => new BizError("NOT_FOUND", msg, 404),
   conflict: (msg: string) => new BizError("CONFLICT", msg, 409),

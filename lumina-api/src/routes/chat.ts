@@ -93,6 +93,7 @@ function routeContext(c: import("hono").Context<Env>, body: ChatBody) {
     userId: user.id,
     aidMode: user.aid_mode === 1,
     preferredProvider: body.provider ?? null,
+    embedPresetId: user.embed_preset_id,
   };
 }
 

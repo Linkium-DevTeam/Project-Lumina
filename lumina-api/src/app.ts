@@ -9,6 +9,7 @@ import { poolRoutes } from "./routes/pool.js";
 import { chatRoutes } from "./routes/chat.js";
 import { moodRoutes } from "./routes/moods.js";
 import { ttsRoutes } from "./routes/tts.js";
+import { embedRoutes } from "./routes/embed.js";
 import type { Env } from "./env.js";
 
 /** 组装 Hono 应用（与监听端口解耦，便于测试与复用）。 */
@@ -49,6 +50,7 @@ export function buildApp(): Hono<Env> {
   app.route("/api/v1/chat", chatRoutes);
   app.route("/api/v1/moods", moodRoutes);
   app.route("/api/v1/tts", ttsRoutes);
+  app.route("/api/v1/embeds", embedRoutes);
 
   // 聚合入口：身份 + 互助模式
   app.get("/api/v1/me", requireAuth(), (c) => {

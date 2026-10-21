@@ -183,7 +183,40 @@ curl -X POST http://localhost:8787/api/v1/tts \
   `siliconflow`（FunAudioLLM/CosyVoice2-0.5B）；请求 `model` 可覆盖；custom Key 必须显式传 `model`。
 - 限流：每分钟 10 次。
 
-## 7. 健康检查
+## 7. 嵌入预设（网站组件）
+
+把 Lumina 作为聊天组件嵌入第三方网站：站点主创建预设（模型配置 + Key 加密存服务端），
+宿主页面一行 `<script src="/embed.js" data-config="预设ID">` 接入。访客零注册，
+自动获得绑定预设的匿名会话，对话只走预设模型。
+
+**管理接口**（需 `Authorization: Bearer <LUMINA_ADMIN_TOKEN>`，未配置该环境变量时禁用）：
+
+```bash
+# 创建预设
+curl -X POST http://localhost:8787/api/v1/embeds \
+  -H "Authorization: Bearer $LUMINA_ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"provider":"deepseek","model":"deepseek-chat","apiKey":"sk-xxx",
+       "label":"我的博客","greeting":"晚上好，我是这个网站的倾听伙伴。"}'
+# provider 同 Key 管理（含 custom + format）；mock 提供商免 Key，适合演示
+
+# 列出 / 删除
+curl http://localhost:8787/api/v1/embeds -H "Authorization: Bearer $LUMINA_ADMIN_TOKEN"
+curl -X DELETE http://localhost:8787/api/v1/embeds/emb_xxxx -H "Authorization: Bearer $LUMINA_ADMIN_TOKEN"
+```
+
+**公开接口**（无鉴权；响应永不含密钥字段）：
+
+```bash
+# 预设公开配置（provider / providerLabel / model / greeting / label）
+curl http://localhost:8787/api/v1/embeds/emb_xxxx/config
+
+# 访客会话：deviceId 可由客户端生成（iframe 内 localStorage 按宿主站点天然分区）
+curl -X POST http://localhost:8787/api/v1/embeds/emb_xxxx/session \
+  -H "Content-Type: application/json" -d '{"deviceId":"……"}'
+# → { token, user, greeting } ；后续对话走 /api/v1/chat（source 为 embed 或 mock）
+```
+
+## 8. 健康检查
 
 ```bash
 curl http://localhost:8787/api/healthz

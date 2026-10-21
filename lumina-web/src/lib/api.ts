@@ -220,7 +220,43 @@ export const api = {
     }
     return res.blob();
   },
+
+  /** 嵌入预设的公开配置（无任何 Key 字段）。 */
+  embedConfig: (id: string) =>
+    callPublic<{
+      id: string;
+      label: string;
+      provider: string;
+      providerLabel: string;
+      model: string;
+      greeting: string;
+    }>(`/api/v1/embeds/${encodeURIComponent(id)}/config`),
+
+  /** 访客会话：匿名注册并绑定嵌入预设。 */
+  embedSession: (id: string, deviceId: string) =>
+    callPublic<{
+      deviceId: string;
+      token: string;
+      user: { id: number; nickname: string };
+      providerLabel: string;
+      greeting: string;
+    }>(`/api/v1/embeds/${encodeURIComponent(id)}/session`, { deviceId }),
 };
+
+/** 无鉴权的公开接口（嵌入组件用）。 */
+async function callPublic<T>(path: string, body?: unknown): Promise<T> {
+  const res = await fetch(baseUrl() + path, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = (await res.json().catch(() => null)) as
+    | { success: boolean; code: string; message: string | null; data: T }
+    | null;
+  if (!data) throw new ApiError("NETWORK", "连不上服务器", res.status);
+  if (!data.success) throw new ApiError(data.code, data.message ?? "请求失败", res.status);
+  return data.data;
+}
 
 // ── 流式对话（SSE over fetch）──
 

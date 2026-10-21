@@ -27,6 +27,7 @@ function run(sql: string): void {
 }
 
 run("PRAGMA journal_mode = WAL;");
+run("PRAGMA busy_timeout = 5000;");
 run("PRAGMA foreign_keys = ON;");
 
 const SCHEMA = [
@@ -73,6 +74,17 @@ const SCHEMA = [
     intensity   REAL,
     created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
   )`,
+  `CREATE TABLE IF NOT EXISTS embeds (
+    id          TEXT PRIMARY KEY,
+    label       TEXT NOT NULL DEFAULT '',
+    provider    TEXT NOT NULL,
+    model       TEXT NOT NULL,
+    base_url    TEXT,
+    format      TEXT NOT NULL DEFAULT 'openai',
+    ciphertext  TEXT NOT NULL,
+    greeting    TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+  )`,
   `CREATE INDEX IF NOT EXISTS idx_logs_user ON chat_logs(user_id, created_at)`,
 ];
 
@@ -87,6 +99,10 @@ const logCols = db.prepare("PRAGMA table_info(chat_logs)").all() as Array<{ name
 if (!logCols.some((c) => c.name === "care")) {
   run("ALTER TABLE chat_logs ADD COLUMN care TEXT");
 }
+const userCols = db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>;
+if (!userCols.some((c) => c.name === "embed_preset_id")) {
+  run("ALTER TABLE users ADD COLUMN embed_preset_id TEXT");
+}
 
 /** 今日日期（UTC，yyyy-mm-dd）。互助配额按 UTC 日清零，简单且一致。 */
 export function today(): string {
@@ -98,6 +114,19 @@ export interface UserRow {
   device_id: string;
   nickname: string;
   aid_mode: number;
+  embed_preset_id: string | null;
+  created_at: string;
+}
+
+export interface EmbedRow {
+  id: string;
+  label: string;
+  provider: string;
+  model: string;
+  base_url: string | null;
+  format: string;
+  ciphertext: string;
+  greeting: string;
   created_at: string;
 }
 
@@ -137,9 +166,38 @@ export function getUserByDevice(deviceId: string): UserRow | undefined {
   return db.prepare("SELECT * FROM users WHERE device_id = ?").get(deviceId) as UserRow | undefined;
 }
 
-export function createUser(deviceId: string, nickname: string): UserRow {
-  db.prepare("INSERT INTO users (device_id, nickname) VALUES (?, ?)").run(deviceId, nickname);
+export function createUser(deviceId: string, nickname: string, embedPresetId: string | null = null): UserRow {
+  db.prepare("INSERT INTO users (device_id, nickname, embed_preset_id) VALUES (?, ?, ?)").run(
+    deviceId,
+    nickname,
+    embedPresetId,
+  );
   return getUserByDevice(deviceId)!;
+}
+
+export function setUserEmbedPreset(userId: number, presetId: string | null): void {
+  db.prepare("UPDATE users SET embed_preset_id = ? WHERE id = ?").run(presetId, userId);
+}
+
+// ── 嵌入预设 ──
+
+export function createEmbed(e: Omit<EmbedRow, "created_at">): EmbedRow {
+  db.prepare(
+    "INSERT INTO embeds (id, label, provider, model, base_url, format, ciphertext, greeting) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+  ).run(e.id, e.label, e.provider, e.model, e.base_url, e.format, e.ciphertext, e.greeting);
+  return getEmbed(e.id)!;
+}
+
+export function getEmbed(id: string): EmbedRow | undefined {
+  return db.prepare("SELECT * FROM embeds WHERE id = ?").get(id) as EmbedRow | undefined;
+}
+
+export function listEmbeds(): EmbedRow[] {
+  return db.prepare("SELECT * FROM embeds ORDER BY created_at DESC").all() as unknown as EmbedRow[];
+}
+
+export function deleteEmbed(id: string): void {
+  db.prepare("DELETE FROM embeds WHERE id = ?").run(id);
 }
 
 export function setAidMode(userId: number, enabled: boolean): void {
