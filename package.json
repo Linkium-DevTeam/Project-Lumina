@@ -21,6 +21,8 @@
     "typecheck": "npm run typecheck -w lumina-api && npm run typecheck -w lumina-web"
   },
   "devDependencies": {
-    "concurrently": "^9.1.2"
+    "@cloudflare/containers": "^0.3.7",
+    "concurrently": "^9.1.2",
+    "wrangler": "^4.157.0"
   }
 }

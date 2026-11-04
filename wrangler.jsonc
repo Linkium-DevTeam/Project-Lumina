@@ -1,0 +1,21 @@
+{
+  // Cloudflare Containers：Worker 为入口，容器由本仓库 Dockerfile 构建
+  // 部署需要 Docker（本地或 GitHub Actions 的 deploy-cloudflare job）
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "project-lumina",
+  "main": "cf-worker/index.ts",
+  "compatibility_date": "2025-11-01",
+  "observability": { "enabled": true },
+  "vars": {
+    "LUMINA_MOCK": "true"
+  },
+  "containers": [
+    {
+      "name": "lumina-app",
+      "class_name": "LuminaContainer",
+      "image": "./Dockerfile",
+      "max_instances": 5
+    }
+  ],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["LuminaContainer"] }]
+}

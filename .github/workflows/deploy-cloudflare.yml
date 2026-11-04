@@ -1,0 +1,55 @@
+name: Deploy Cloudflare
+
+# Cloudflare Containers 部署：构建镜像（需要 Docker）→ 推送 CF 托管 registry → 上线
+# 所需 GitHub Secrets（仓库 Settings → Secrets and variables → Actions）：
+#   CLOUDFLARE_API_TOKEN  — API Token，权限：Containers Edit + Workers Scripts Edit + Durable Objects Edit
+#   CLOUDFLARE_ACCOUNT_ID — Cloudflare 账号 ID
+#   LUMINA_MASTER_KEY     — 应用主密钥（openssl rand -base64 32）
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: deploy-cloudflare
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: 构建镜像并部署
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 同步 Worker Secret（Master Key）
+        run: printf "%s" "${LUMINA_MASTER_KEY}" | npx wrangler secret put LUMINA_MASTER_KEY
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          LUMINA_MASTER_KEY: ${{ secrets.LUMINA_MASTER_KEY }}
+
+      - name: 部署（构建容器镜像 → 推送 → 上线）
+        run: npx wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      - name: 冒烟测试（healthz）
+        run: |
+          # workers.dev 路由在 rollout 完成后生效；最多等 60 秒
+          for i in $(seq 1 12); do
+            if curl -sf "https://project-lumina.linkium.workers.dev/api/healthz" | grep -q lumina; then
+              echo "healthz OK"; exit 0
+            fi
+            sleep 5
+          done
+          echo "healthz 未通过（可能为冷启动/传播延迟）"; exit 1
