@@ -173,6 +173,32 @@ event: done   data: {"provider":"deepseek","model":"deepseek-chat","source":"own
 - `done.text` 为最终全文（含可能的词典兜底修正），以它为准落显示。
 - 客户端断开即中止上游请求。
 
+### 4.3 重新生成 / 编辑上一条
+
+两个动作都走同一个对话接口，用 `mode` 声明意图——**上下文由服务端按 `chat_logs` 重建**，
+客户端不需要（也不应该）自己拼历史：
+
+| mode | 含义 | message |
+|---|---|---|
+| `append`（默认） | 普通新消息，用请求里的 `history` 作为上下文 | 必填 |
+| `regenerate` | 丢弃最后一条助手回复，用库里同一条提问重新生成 | 可省略 |
+| `edit` | 改写最后一条提问（旧回复一并作废）后重新生成 | 必填（新的提问文本） |
+
+```bash
+# 重新生成最后一条回复（不需要重发问题）
+curl -N -X POST http://localhost:8787/api/v1/chat/stream \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"mode": "regenerate"}'
+
+# 编辑上一条提问后重新回答
+curl -X POST http://localhost:8787/api/v1/chat \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"mode": "edit", "message": "其实我今天还挺好的"}'
+```
+
+旧回复在新回复**成功生成后**才删除（同一事务内完成），所以生成失败不会把原来的答案弄丢；
+若流式过程中途断开，旧回复同样保留，客户端重试即可。
+
 ## 5. 心情轨迹与存档
 
 ```bash

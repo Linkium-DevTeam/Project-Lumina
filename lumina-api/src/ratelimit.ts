@@ -35,4 +35,10 @@ export class RateLimiter {
       }
     }
   }
+
+  /** 清空桶（测试用；也便于运维在排障后手动恢复配额）。 */
+  reset(key?: string): void {
+    if (key === undefined) this.buckets.clear();
+    else this.buckets.delete(key);
+  }
 }

@@ -1,8 +1,8 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
-import { chatStream, type CareInfo, type ChatTurn } from "../lib/api.js";
+import { chatStream, type CareInfo, type ChatTurn, type TurnMode } from "../lib/api.js";
 import type { OrbState } from "../soul/orb.js";
 import CareCard from "./CareCard.js";
-import { IconArrowDown, IconCheck, IconCopy, IconVolume } from "./icons.js";
+import { IconArrowDown, IconCheck, IconCopy, IconEdit, IconRefresh, IconVolume } from "./icons.js";
 
 interface Props {
   turns: ChatTurn[];
@@ -15,6 +15,10 @@ interface Props {
   onAssistantMood: (mood: import("../lib/api.js").Mood | null) => void;
   onAssistantCare: (care: CareInfo | null) => void;
   onAssistantDone: (finalText: string, source: string | null, care: CareInfo | null) => void;
+  /** 重新生成前：把最后一条助手回复从界面上撤掉 */
+  onRegenerateStart: () => void;
+  /** 编辑上一条提问：替换文本并撤掉旧回复 */
+  onEditLastUser: (text: string) => void;
   onStateChange: (s: OrbState) => void;
   onError: (msg: string) => void;
 }
@@ -37,8 +41,12 @@ interface TurnProps {
   index: number;
   speaking: boolean;
   streaming: boolean;
+  canEdit?: boolean;
+  canRegenerate?: boolean;
   onSpeak: (text: string, index: number | null) => void;
   onContinue: () => void;
+  onEdit?: (text: string) => void;
+  onRegenerate?: () => void;
 }
 
 /** 复制到剪贴板（非安全上下文/旧浏览器降级到选区复制）。 */
@@ -63,6 +71,9 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
+const actionCls =
+  "flex items-center gap-1 rounded-full px-2 py-1.5 text-[11px] text-white/45 transition hover:bg-white/8 hover:text-white/80";
+
 /**
  * 单条消息（memo）：流式增量只替换最后一条的 turn 对象，
  * 其余历史消息引用不变，不会随每个 delta 重渲染。
@@ -72,10 +83,16 @@ const MemoTurn = memo(function MemoTurn({
   index,
   speaking,
   streaming,
+  canEdit = false,
+  canRegenerate = false,
   onSpeak,
   onContinue,
+  onEdit,
+  onRegenerate,
 }: TurnProps) {
   const [copied, setCopied] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(turn.content);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(
@@ -94,19 +111,86 @@ const MemoTurn = memo(function MemoTurn({
   };
 
   if (turn.role === "user") {
+    if (editing) {
+      const save = () => {
+        const text = draft.trim();
+        if (!text) return;
+        setEditing(false);
+        onEdit?.(text);
+      };
+      return (
+        <div className="rise flex flex-col items-end gap-1.5">
+          <div className="w-full max-w-[92%] rounded-3xl rounded-br-lg border border-teal-200/25 bg-white/[0.06] p-1.5">
+            <textarea
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setEditing(false);
+                  setDraft(turn.content);
+                }
+                if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  save();
+                }
+              }}
+              autoFocus
+              rows={Math.min(6, Math.max(1, Math.ceil(draft.length / 34)))}
+              maxLength={MAX_LEN}
+              aria-label="编辑这条消息"
+              className="w-full resize-none bg-transparent px-3 py-2 text-[14.5px] leading-7 text-white/90 outline-none"
+            />
+            <div className="flex items-center justify-between gap-2 px-1 pt-1">
+              <span className="text-[10.5px] text-white/30">⌘/Ctrl + Enter 保存</span>
+              <div className="flex gap-1.5">
+                <button
+                  onClick={() => {
+                    setEditing(false);
+                    setDraft(turn.content);
+                  }}
+                  className="rounded-full px-2.5 py-1 text-[11px] text-white/55 hover:bg-white/8"
+                >
+                  取消
+                </button>
+                <button
+                  onClick={save}
+                  disabled={!draft.trim() || draft.trim() === turn.content.trim()}
+                  className="rounded-full bg-white/90 px-3 py-1 text-[11px] font-medium text-[#0b0d12] transition hover:bg-white disabled:opacity-35"
+                >
+                  保存并重新回答
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="rise group flex flex-col items-end gap-1">
         <div className="max-w-[82%] rounded-3xl rounded-br-lg border border-white/8 bg-white/[0.055] px-4 py-2.5 text-[14.5px] leading-7 whitespace-pre-wrap text-white/85">
           {turn.content}
         </div>
-        <button
-          onClick={onCopy}
-          aria-label="复制这条消息"
-          className="mr-1 flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] text-white/30 transition hover:!text-white/70 focus-visible:text-white/70 sm:text-transparent sm:group-hover:text-white/35"
-        >
-          {copied ? <IconCheck className="h-3 w-3" /> : <IconCopy className="h-3 w-3" />}
-          <span className="hidden sm:inline">{copied ? "已复制" : "复制"}</span>
-        </button>
+        <div className="flex items-center gap-0.5 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100">
+          {canEdit && !streaming && (
+            <button
+              onClick={() => {
+                setDraft(turn.content);
+                setEditing(true);
+              }}
+              aria-label="编辑这条消息"
+              className={actionCls}
+            >
+              <IconEdit className="h-3 w-3" />
+              <span className="hidden sm:inline">编辑</span>
+            </button>
+          )}
+          <button onClick={onCopy} aria-label="复制这条消息" className={actionCls}>
+            {copied ? <IconCheck className="h-3 w-3" /> : <IconCopy className="h-3 w-3" />}
+            <span className="hidden sm:inline">{copied ? "已复制" : "复制"}</span>
+          </button>
+        </div>
       </div>
     );
   }
@@ -134,11 +218,7 @@ const MemoTurn = memo(function MemoTurn({
           {/* 悬停/键盘聚焦时出现的操作行 */}
           {!isStreaming && (
             <div className="mt-1 flex items-center gap-1 opacity-100 transition-opacity duration-200 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100">
-              <button
-                onClick={onCopy}
-                className="flex items-center gap-1 rounded-full px-2 py-1.5 text-[11px] text-white/45 transition hover:bg-white/8 hover:text-white/80"
-                aria-label="复制这条回复"
-              >
+              <button onClick={onCopy} className={actionCls} aria-label="复制这条回复">
                 {copied ? <IconCheck className="h-3 w-3" /> : <IconCopy className="h-3 w-3" />}
                 <span className="hidden sm:inline">{copied ? "已复制" : "复制"}</span>
               </button>
@@ -152,6 +232,16 @@ const MemoTurn = memo(function MemoTurn({
                 <IconVolume className="h-3 w-3" />
                 <span className="hidden sm:inline">{speaking ? "停止" : "朗读"}</span>
               </button>
+              {canRegenerate && (
+                <button
+                  onClick={onRegenerate}
+                  className={actionCls}
+                  aria-label="重新生成这条回复"
+                >
+                  <IconRefresh className="h-3 w-3" />
+                  <span className="hidden sm:inline">重新生成</span>
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -171,6 +261,8 @@ export default function ChatView({
   onAssistantMood,
   onAssistantCare,
   onAssistantDone,
+  onRegenerateStart,
+  onEditLastUser,
   onStateChange,
   onError,
 }: Props) {
@@ -183,6 +275,7 @@ export default function ChatView({
   const abortRef = useRef<AbortController | null>(null);
   const fullRef = useRef("");
   const stickRef = useRef(true);
+  const streamingRef = useRef(false);
 
   // ── 流式增量合帧：每个 delta 只累加到 ref，rAF 里合并成一次 setState ──
   const pendingRef = useRef<{ chunk: string; full: string } | null>(null);
@@ -249,60 +342,97 @@ export default function ChatView({
     [focusInput],
   );
 
-  async function send() {
+  /**
+   * 发起一轮对话。append 用本地 turns 作为历史；
+   * regenerate / edit 由服务端按落库记录重建上下文，客户端只需给模式。
+   */
+  const startStream = useCallback(
+    async (message: string, mode: TurnMode, history: ChatTurn[]) => {
+      setStreaming(true);
+      streamingRef.current = true;
+      setSource(null);
+      fullRef.current = "";
+      pendingRef.current = null;
+      onStateChange("thinking");
+      stickRef.current = true;
+
+      const ac = new AbortController();
+      abortRef.current = ac;
+
+      try {
+        await chatStream(
+          message,
+          history,
+          {
+            onMeta: (meta) => setSource(SOURCE_BADGE[meta.source] ?? meta.provider),
+            onDelta: (chunk) => {
+              fullRef.current += chunk;
+              queueDelta(chunk, fullRef.current);
+              onStateChange("speaking");
+            },
+            onMood: (mood) => onAssistantMood(mood),
+            onCare: (c) => onAssistantCare(c),
+            onDone: (info) => {
+              flushDelta();
+              onAssistantDone(info.text || fullRef.current, info.source, info.care ?? null);
+              setStreaming(false);
+              streamingRef.current = false;
+              onStateChange("idle");
+            },
+            onError: (err) => {
+              flushDelta();
+              onError(err.message);
+              setStreaming(false);
+              streamingRef.current = false;
+              onStateChange("idle");
+            },
+          },
+          ac.signal,
+          mode,
+        );
+      } catch {
+        // 用户中止 / 流读取中断：错误已由 onError 或中止语义处理，这里只负责复位
+      } finally {
+        // 正常结束 / 用户中止 / 读取报错都要落盘已收到的增量并复位状态
+        flushDelta();
+        setStreaming(false);
+        streamingRef.current = false;
+        onStateChange("idle");
+      }
+    },
+    [flushDelta, onAssistantCare, onAssistantDone, onAssistantMood, onError, onStateChange, queueDelta],
+  );
+
+  function send() {
     const message = input.trim();
-    if (!message || streaming) return;
+    if (!message || streamingRef.current) return;
     setInput("");
     onUserTurn(message);
-    setStreaming(true);
-    setSource(null);
-    fullRef.current = "";
-    pendingRef.current = null;
-    onStateChange("thinking");
-    stickRef.current = true;
-
-    const ac = new AbortController();
-    abortRef.current = ac;
-
-    // 闭包里的 turns 尚不含本条消息，正好作为历史上下文
-    try {
-      await chatStream(
-        message,
-        turns,
-        {
-          onMeta: (meta) => setSource(SOURCE_BADGE[meta.source] ?? meta.provider),
-          onDelta: (chunk) => {
-            fullRef.current += chunk;
-            queueDelta(chunk, fullRef.current);
-            onStateChange("speaking");
-          },
-          onMood: (mood) => onAssistantMood(mood),
-          onCare: (c) => onAssistantCare(c),
-          onDone: (info) => {
-            flushDelta();
-            onAssistantDone(info.text || fullRef.current, info.source, info.care ?? null);
-            setStreaming(false);
-            onStateChange("idle");
-          },
-          onError: (err) => {
-            flushDelta();
-            onError(err.message);
-            setStreaming(false);
-            onStateChange("idle");
-          },
-        },
-        ac.signal,
-      );
-    } catch {
-      // 用户中止 / 流读取中断：错误已由 onError 或中止语义处理，这里只负责复位
-    } finally {
-      // 正常结束 / 用户中止 / 读取报错都要落盘已收到的增量并复位状态
-      flushDelta();
-      setStreaming(false);
-      onStateChange("idle");
-    }
+    void startStream(message, "append", turns);
   }
 
+  // memo 组件需要稳定引用：逻辑每次渲染更新到 ref，回调本身保持不变
+  const regenerateRef = useRef<() => void>(() => {});
+  regenerateRef.current = () => {
+    if (streamingRef.current) return;
+    onRegenerateStart();
+    void startStream("", "regenerate", []);
+  };
+
+  const editRef = useRef<(text: string) => void>(() => {});
+  editRef.current = (text: string) => {
+    if (streamingRef.current) return;
+    onEditLastUser(text);
+    void startStream(text, "edit", []);
+  };
+
+  const onRegenerate = useCallback(() => regenerateRef.current(), []);
+  const onEdit = useCallback((text: string) => editRef.current(text), []);
+
+  const lastUserIndex = (() => {
+    for (let i = turns.length - 1; i >= 0; i--) if (turns[i]!.role === "user") return i;
+    return -1;
+  })();
   const last = turns[turns.length - 1];
   const awaiting = streaming && (!last || last.role === "user");
   const nearLimit = input.length > MAX_LEN - 800;
@@ -357,8 +487,12 @@ export default function ChatView({
               index={i}
               speaking={speakingIndex === i}
               streaming={streaming && i === turns.length - 1 && t.role === "assistant"}
+              canEdit={i === lastUserIndex && !streaming}
+              canRegenerate={i === turns.length - 1 && t.role === "assistant" && !streaming}
               onSpeak={onSpeak}
               onContinue={focusInput}
+              onEdit={onEdit}
+              onRegenerate={onRegenerate}
             />
           ))}
 

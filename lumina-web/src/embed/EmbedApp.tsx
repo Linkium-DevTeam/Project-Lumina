@@ -189,6 +189,34 @@ export default function EmbedApp() {
     if (open) console.warn("[lumina]", msg);
   }, [open]);
 
+  /** 与主站同构：重新生成前撤掉旧回复，编辑上一条则替换文本 */
+  const onRegenerateStart = useCallback(() => {
+    setStreamCare(null);
+    stopSpeaking();
+    speechHandleRef.current?.stop();
+    setSpeakingIndex(null);
+    setTurns((ts) => {
+      const next = [...ts];
+      while (next.length > 0 && next[next.length - 1]!.role === "assistant") next.pop();
+      return next;
+    });
+  }, []);
+
+  const onEditLastUser = useCallback((text: string) => {
+    setStreamCare(null);
+    stopSpeaking();
+    speechHandleRef.current?.stop();
+    setSpeakingIndex(null);
+    setTurns((ts) => {
+      let i = ts.length - 1;
+      while (i >= 0 && ts[i]!.role === "assistant") i--;
+      if (i < 0) return ts;
+      const next = ts.slice(0, i);
+      next.push({ role: "user", content: text });
+      return next;
+    });
+  }, []);
+
   // 自动朗读（与主站一致的防循环校验）
   useEffect(() => {
     const pending = pendingAutoReadRef.current;
@@ -289,6 +317,8 @@ export default function EmbedApp() {
             onAssistantMood={onAssistantMood}
             onAssistantCare={onAssistantCare}
             onAssistantDone={onAssistantDone}
+            onRegenerateStart={onRegenerateStart}
+            onEditLastUser={onEditLastUser}
             onStateChange={setOrbState}
             onError={onError}
           />

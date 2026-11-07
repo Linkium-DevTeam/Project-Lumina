@@ -84,8 +84,11 @@ beforeAll(async () => {
   app = buildApp();
 });
 
-beforeEach(() => {
+beforeEach(async () => {
   stubUpstream();
+  // 用例共享同一个用户，限流桶会跨用例累积；每个用例前重置，避免 429 干扰断言
+  const { chatLimiter } = await import("../src/routes/chat.js");
+  chatLimiter.reset();
 });
 
 afterEach(() => {
@@ -392,7 +395,60 @@ describe("lumina api", () => {
     expect(body.code).toBe("PAYLOAD_TOO_LARGE");
   });
 
+  it("重新生成：替换最后一条回复，不新增提问", async () => {
+    const clear = await api("DELETE", "/api/v1/chat/history");
+    expect(clear.status).toBe(200);
+
+    await api("POST", "/api/v1/chat", { message: "第一问：今天有点累" });
+    const before = await json<Envelope<{ logs: Array<{ role: string; content: string }> }>>(
+      await api("GET", "/api/v1/moods/logs?limit=50"),
+    );
+    expect(before.data.logs.length).toBe(2);
+
+    // regenerate 不需要客户端重发提问：服务端以库里最后一条 user 消息为准
+    const res = await api("POST", "/api/v1/chat", { mode: "regenerate" });
+    const data = await json<Envelope<{ text: string }>>(res);
+    expect(data.success).toBe(true);
+    expect(data.data.text.length).toBeGreaterThan(0);
+
+    const after = await json<Envelope<{ logs: Array<{ role: string; content: string }> }>>(
+      await api("GET", "/api/v1/moods/logs?limit=50"),
+    );
+    // 仍然是「一问一答」：旧回复被替换而不是追加
+    expect(after.data.logs.length).toBe(2);
+    expect(after.data.logs[0]!.role).toBe("user");
+    expect(after.data.logs[0]!.content).toBe("第一问：今天有点累");
+    expect(after.data.logs[1]!.role).toBe("assistant");
+  });
+
+  it("编辑上一条：改写提问文本并替换旧回复", async () => {
+    const res = await api("POST", "/api/v1/chat", {
+      mode: "edit",
+      message: "改写后的提问：其实我今天挺开心的",
+    });
+    expect(res.status).toBe(200);
+
+    const logs = await json<Envelope<{ logs: Array<{ role: string; content: string }> }>>(
+      await api("GET", "/api/v1/moods/logs?limit=50"),
+    );
+    expect(logs.data.logs.length).toBe(2);
+    expect(logs.data.logs[0]!.content).toBe("改写后的提问：其实我今天挺开心的");
+  });
+
+  it("没有历史时重新生成返回 400", async () => {
+    await api("DELETE", "/api/v1/chat/history");
+    const res = await api("POST", "/api/v1/chat", { mode: "regenerate" });
+    expect(res.status).toBe(400);
+  });
+
+  it("非法 mode 被拒绝", async () => {
+    const res = await api("POST", "/api/v1/chat", { message: "hi", mode: "rewind" });
+    expect(res.status).toBe(400);
+  });
+
   it("新的开始：清空对话存档后 logs 为空", async () => {
+    // 先确保有一条记录，避免依赖前面用例的执行顺序
+    await api("POST", "/api/v1/chat", { message: "留一条记录" });
     const before = await json<Envelope<{ logs: unknown[] }>>(
       await api("GET", "/api/v1/moods/logs?limit=50"),
     );

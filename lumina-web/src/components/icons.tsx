@@ -91,6 +91,21 @@ export const IconTake = (p: SVGProps<SVGSVGElement>) => (
   </Base>
 );
 
+/** 重新生成：绕一圈回来的箭头 */
+export const IconRefresh = (p: SVGProps<SVGSVGElement>) => (
+  <Base {...p}>
+    <path d="M20 11a8 8 0 1 0-2.6 6" />
+    <path d="M20 5v6h-6" />
+  </Base>
+);
+
+/** 编辑：一支笔 */
+export const IconEdit = (p: SVGProps<SVGSVGElement>) => (
+  <Base {...p}>
+    <path d="M4 20h4L19.5 8.5a2.1 2.1 0 0 0-3-3L5 17v3z" />
+  </Base>
+);
+
 /** 加载态小圆环 */
 export const Spinner = ({ className = "" }: { className?: string }) => (
   <svg viewBox="0 0 24 24" className={`animate-spin ${className}`} aria-hidden="true">

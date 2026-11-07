@@ -375,11 +375,14 @@ export interface StreamHandlers {
   onError?: (err: ApiError) => void;
 }
 
+export type TurnMode = "append" | "regenerate" | "edit";
+
 export async function chatStream(
   message: string,
   history: ChatTurn[],
   handlers: StreamHandlers,
   signal?: AbortSignal,
+  mode: TurnMode = "append",
 ): Promise<void> {
   let res: Response;
   try {
@@ -389,7 +392,7 @@ export async function chatStream(
         "content-type": "application/json",
         ...(store.token ? { authorization: `Bearer ${store.token}` } : {}),
       },
-      body: JSON.stringify({ message, history }),
+      body: JSON.stringify({ message, history, mode }),
       signal,
     });
   } catch (e) {

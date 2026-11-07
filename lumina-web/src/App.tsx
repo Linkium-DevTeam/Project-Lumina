@@ -264,6 +264,38 @@ export default function App() {
     setStreamCare(c);
   }, []);
 
+  /** 重新生成：先把旧回复从界面上撤掉（服务端会按落库记录重建上下文） */
+  const onRegenerateStart = useCallback(() => {
+    setStreamCare(null);
+    stopAudio();
+    stopSpeaking();
+    setSpeakingIndex(null);
+    setTurns((ts) => {
+      const next = [...ts];
+      while (next.length > 0 && next[next.length - 1]!.role === "assistant") next.pop();
+      return next;
+    });
+  }, [stopAudio]);
+
+  /** 编辑上一条提问：替换文本并丢掉其后的旧回复 */
+  const onEditLastUser = useCallback(
+    (text: string) => {
+      setStreamCare(null);
+      stopAudio();
+      stopSpeaking();
+      setSpeakingIndex(null);
+      setTurns((ts) => {
+        let i = ts.length - 1;
+        while (i >= 0 && ts[i]!.role === "assistant") i--;
+        if (i < 0) return ts;
+        const next = ts.slice(0, i);
+        next.push({ role: "user", content: text });
+        return next;
+      });
+    },
+    [stopAudio],
+  );
+
   const onAssistantDone = useCallback(
     (finalText: string, source: string | null, care: CareInfo | null) => {
       setTurns((ts) => {
@@ -384,6 +416,8 @@ export default function App() {
         onAssistantMood={onAssistantMood}
         onAssistantCare={onAssistantCare}
         onAssistantDone={onAssistantDone}
+        onRegenerateStart={onRegenerateStart}
+        onEditLastUser={onEditLastUser}
         onStateChange={setOrbState}
         onError={onError}
       />
