@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import SoulSphere from "./soul/SoulSphere.js";
-import type { OrbState } from "./soul/orb.js";
 import ChatView from "./components/ChatView.js";
 import MoodStrip from "./components/MoodStrip.js";
 import Hotlines from "./components/Hotlines.js";
@@ -9,19 +8,8 @@ import Settings from "./components/Settings.js";
 import Toast from "./components/Toast.js";
 import ConfirmDialog from "./components/ConfirmDialog.js";
 import { IconGear, IconPhone, IconPlus } from "./components/icons.js";
-import {
-  api,
-  isAuthError,
-  store,
-  type CareInfo,
-  type ChatTurn,
-  type Mood,
-} from "./lib/api.js";
-import { speak, stopSpeaking, type SpeakHandle } from "./lib/speech.js";
-
-interface MoodMark extends Mood {
-  at: string;
-}
+import { api, isAuthError, store } from "./lib/api.js";
+import { useChatThread } from "./lib/useChatThread.js";
 
 /** 按当地时间打招呼——深夜不说"早上好"。 */
 function greeting(): string {
@@ -40,24 +28,13 @@ export default function App() {
     store.token ? "booting" : "onboarding",
   );
   const [nickname, setNickname] = useState(store.nickname);
-  const [turns, setTurns] = useState<ChatTurn[]>([]);
-  const [mood, setMood] = useState<Mood | null>(null);
-  const [marks, setMarks] = useState<MoodMark[]>([]);
-  const [orbState, setOrbState] = useState<OrbState>("idle");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [hotlinesOpen, setHotlinesOpen] = useState(false);
   const [toast, setToast] = useState("");
-  const [streamCare, setStreamCare] = useState<CareInfo | null>(null);
-  const [speakingIndex, setSpeakingIndex] = useState<number | null>(null);
   const [confirmNew, setConfirmNew] = useState(false);
   const [clearing, setClearing] = useState(false);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const orbApiRef = useRef<{ pulse: () => void } | null>(null);
-  const speechHandleRef = useRef<SpeakHandle | null>(null);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const audioUrlRef = useRef<string | null>(null);
-  const ttsAbortRef = useRef<AbortController | null>(null);
-  const pendingAutoReadRef = useRef<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -71,6 +48,28 @@ export default function App() {
     },
     [],
   );
+
+  // 对话状态机与语音（与嵌入件共用同一份实现，差异只在 options）
+  const {
+    turns,
+    mood,
+    marks,
+    care,
+    orbState,
+    speakingIndex,
+    setTurns,
+    setMarks,
+    setMood,
+    stopAll,
+    resetThread,
+    handlers,
+  } = useChatThread({
+    serverTts: true,
+    trackMarks: true,
+    onSpeakBoundary: () => orbApiRef.current?.pulse(),
+    onPoolSource: () => showToast("这束光来自互助池——某位陌生人捐赠的钥匙。"),
+    onError: showToast,
+  });
 
   // ── 启动：校验本地 token，恢复会话与心情轨迹 ──
   useEffect(() => {
@@ -117,234 +116,32 @@ export default function App() {
       alive = false;
       clearTimeout(slowTimer);
     };
-  }, [showToast]);
+  }, [showToast, setTurns, setMarks, setMood]);
 
   const onReady = useCallback((name: string) => {
     setNickname(name);
     setPhase("ready");
   }, []);
 
-  // ── 语音 ──
-  const settleSpeak = useCallback(() => {
-    setSpeakingIndex(null);
-    setOrbState((s) => (s === "speaking" ? "idle" : s));
-  }, []);
-
-  /** 停掉当前服务端音频、回收 objectURL，并中止在途的 TTS 请求。 */
-  const stopAudio = useCallback(() => {
-    ttsAbortRef.current?.abort();
-    ttsAbortRef.current = null;
-    const audio = audioRef.current;
-    if (audio) {
-      audio.onended = null;
-      audio.onerror = null;
-      audio.pause();
-      audioRef.current = null;
-    }
-    if (audioUrlRef.current) {
-      URL.revokeObjectURL(audioUrlRef.current);
-      audioUrlRef.current = null;
-    }
-  }, []);
-
-  const startSpeak = useCallback(
-    (text: string, index: number) => {
-      stopAudio();
-      stopSpeaking();
-      speechHandleRef.current?.stop();
-      speechHandleRef.current = null;
-      setSpeakingIndex(index);
-      setOrbState("speaking");
-
-      if (store.voiceMode === "server") {
-        const ac = new AbortController();
-        ttsAbortRef.current = ac;
-        api
-          .tts(text, { signal: ac.signal })
-          .then((blob) => {
-            // 已被新一次朗读 / 停止操作取消：丢弃过期响应，不播放
-            if (ac.signal.aborted) return;
-            ttsAbortRef.current = null;
-            const url = URL.createObjectURL(blob);
-            audioUrlRef.current = url;
-            const audio = new Audio(url);
-            audioRef.current = audio;
-            let finished = false;
-            const finish = () => {
-              if (finished) return;
-              // 已被下一次朗读 / 停止接管：URL 与状态都已由 stopAudio 处理
-              if (audioRef.current !== audio) return;
-              finished = true;
-              audioRef.current = null;
-              if (audioUrlRef.current === url) {
-                URL.revokeObjectURL(url);
-                audioUrlRef.current = null;
-              }
-              settleSpeak();
-            };
-            audio.onended = finish;
-            audio.onerror = finish;
-            void audio.play().catch(finish);
-          })
-          .catch((e) => {
-            if (ac.signal.aborted) return;
-            ttsAbortRef.current = null;
-            showToast(`${e instanceof Error ? e.message : "语音合成失败"}，改用浏览器语音`);
-            speechHandleRef.current = speak(text, {
-              voiceURI: store.voiceURI || undefined,
-              onBoundary: () => orbApiRef.current?.pulse(),
-              onEnd: settleSpeak,
-            });
-          });
-        return;
-      }
-
-      speechHandleRef.current = speak(text, {
-        voiceURI: store.voiceURI || undefined,
-        onBoundary: () => orbApiRef.current?.pulse(),
-        onEnd: settleSpeak,
-      });
-    },
-    [settleSpeak, showToast, stopAudio],
-  );
-
-  const onSpeak = useCallback(
-    (text: string, index: number | null) => {
-      if (index === null) {
-        stopAudio();
-        stopSpeaking();
-        speechHandleRef.current?.stop();
-        speechHandleRef.current = null;
-        setSpeakingIndex(null);
-        setOrbState((s) => (s === "speaking" ? "idle" : s));
-        return;
-      }
-      startSpeak(text, index);
-    },
-    [startSpeak, stopAudio],
-  );
-
-  // 卸载时回收音频 objectURL / 中止 TTS
-  useEffect(() => stopAudio, [stopAudio]);
-
-  // 自动朗读：done 带回的文本与最新一条助手消息对上时才朗读，避免循环
-  useEffect(() => {
-    const pending = pendingAutoReadRef.current;
-    if (!pending) return;
-    const last = turns.at(-1);
-    if (last?.role === "assistant" && last.content === pending) {
-      pendingAutoReadRef.current = null;
-      startSpeak(last.content, turns.length - 1);
-    }
-  }, [turns, startSpeak]);
-
-  // ── 对话回调 ──
-  const onUserTurn = useCallback((content: string) => {
-    setStreamCare(null);
-    setTurns((ts) => [...ts, { role: "user", content }]);
-  }, []);
-
-  const onAssistantDelta = useCallback((_chunk: string, full: string) => {
-    setTurns((ts) => {
-      const lastTs = ts.at(-1);
-      if (lastTs?.role === "assistant") {
-        return [...ts.slice(0, -1), { role: "assistant", content: full }];
-      }
-      return [...ts, { role: "assistant", content: full }];
-    });
-  }, []);
-
-  const onAssistantMood = useCallback((m: Mood | null) => {
-    if (!m) return;
-    setMood(m);
-    setMarks((ms) => [...ms.slice(-23), { ...m, at: new Date().toISOString() }]);
-  }, []);
-
-  const onAssistantCare = useCallback((c: CareInfo | null) => {
-    setStreamCare(c);
-  }, []);
-
-  /** 重新生成：先把旧回复从界面上撤掉（服务端会按落库记录重建上下文） */
-  const onRegenerateStart = useCallback(() => {
-    setStreamCare(null);
-    stopAudio();
-    stopSpeaking();
-    setSpeakingIndex(null);
-    setTurns((ts) => {
-      const next = [...ts];
-      while (next.length > 0 && next[next.length - 1]!.role === "assistant") next.pop();
-      return next;
-    });
-  }, [stopAudio]);
-
-  /** 编辑上一条提问：替换文本并丢掉其后的旧回复 */
-  const onEditLastUser = useCallback(
-    (text: string) => {
-      setStreamCare(null);
-      stopAudio();
-      stopSpeaking();
-      setSpeakingIndex(null);
-      setTurns((ts) => {
-        let i = ts.length - 1;
-        while (i >= 0 && ts[i]!.role === "assistant") i--;
-        if (i < 0) return ts;
-        const next = ts.slice(0, i);
-        next.push({ role: "user", content: text });
-        return next;
-      });
-    },
-    [stopAudio],
-  );
-
-  const onAssistantDone = useCallback(
-    (finalText: string, source: string | null, care: CareInfo | null) => {
-      setTurns((ts) => {
-        const lastTs = ts.at(-1);
-        if (lastTs?.role === "assistant") {
-          return [...ts.slice(0, -1), { role: "assistant", content: finalText, care }];
-        }
-        return ts;
-      });
-      // 卡片随消息落库展示；清掉流式态的卡避免重复
-      setStreamCare(null);
-      if (care?.level === "urgent") {
-        setMood((m) => m ?? { emotion: "sad", intensity: 0.8 });
-      }
-      if (store.autoRead) {
-        pendingAutoReadRef.current = finalText;
-      }
-      if (source === "pool") {
-        showToast("这束光来自互助池——某位陌生人捐赠的钥匙。");
-      }
-    },
-    [showToast],
-  );
-
-  const onError = useCallback((msg: string) => showToast(msg), [showToast]);
-
   const refreshMoods = useCallback(() => {
     api.moods().then((m) => setMarks(m.moods)).catch(() => {});
-  }, []);
+  }, [setMarks]);
 
   // ── 新的开始 ──
   const startNewChat = useCallback(async () => {
     setClearing(true);
     try {
       await api.clearLogs();
-      setTurns([]);
-      setMarks([]);
-      setStreamCare(null);
+      resetThread();
       setConfirmNew(false);
-      stopAudio();
-      stopSpeaking();
-      setSpeakingIndex(null);
+      stopAll();
       showToast("已经翻到新的一页。想说点什么都可以。");
     } catch (e) {
       showToast(e instanceof Error ? e.message : "清空失败，稍后再试");
     } finally {
       setClearing(false);
     }
-  }, [showToast, stopAudio]);
+  }, [showToast, stopAll, resetThread]);
 
   // ── 启动占位：不留白屏，也不闪引导页 ──
   if (phase === "booting") {
@@ -408,18 +205,18 @@ export default function App() {
       {/* 对话 */}
       <ChatView
         turns={turns}
-        care={streamCare}
+        care={care}
         speakingIndex={speakingIndex}
-        onSpeak={onSpeak}
-        onUserTurn={onUserTurn}
-        onAssistantDelta={onAssistantDelta}
-        onAssistantMood={onAssistantMood}
-        onAssistantCare={onAssistantCare}
-        onAssistantDone={onAssistantDone}
-        onRegenerateStart={onRegenerateStart}
-        onEditLastUser={onEditLastUser}
-        onStateChange={setOrbState}
-        onError={onError}
+        onSpeak={handlers.onSpeak}
+        onUserTurn={handlers.onUserTurn}
+        onAssistantDelta={handlers.onAssistantDelta}
+        onAssistantMood={handlers.onAssistantMood}
+        onAssistantCare={handlers.onAssistantCare}
+        onAssistantDone={handlers.onAssistantDone}
+        onRegenerateStart={handlers.onRegenerateStart}
+        onEditLastUser={handlers.onEditLastUser}
+        onStateChange={handlers.onStateChange}
+        onError={handlers.onError}
       />
 
       <Toast message={toast} onClose={() => setToast("")} />

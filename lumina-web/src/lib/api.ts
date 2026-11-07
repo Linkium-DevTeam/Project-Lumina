@@ -22,6 +22,12 @@ export interface CareInfo {
   minor?: boolean;
 }
 
+/** 上游回传的 token 用量（上游不报时为 null）。 */
+export interface UsageInfo {
+  promptTokens: number;
+  completionTokens: number;
+}
+
 export interface UserDto {
   id: number;
   nickname: string;
@@ -59,13 +65,15 @@ export interface ChatResultDto {
   provider: string;
   model: string;
   source: "own" | "pool" | "mock";
-  usage: { promptTokens: number; completionTokens: number } | null;
+  usage: UsageInfo | null;
 }
 
 export interface ChatTurn {
   role: "user" | "assistant";
   content: string;
   care?: CareInfo | null;
+  /** 仅助手回复有：这一轮的 token 用量 */
+  usage?: UsageInfo | null;
 }
 
 // ── 存储 ──
@@ -371,6 +379,7 @@ export interface StreamHandlers {
     provider: string | null;
     source: ChatResultDto["source"] | null;
     care: CareInfo | null;
+    usage: UsageInfo | null;
   }) => void;
   onError?: (err: ApiError) => void;
 }
@@ -441,8 +450,9 @@ export async function chatStream(
           provider: string | null;
           source: ChatResultDto["source"] | null;
           care: CareInfo | null;
+          usage?: UsageInfo | null;
         };
-        handlers.onDone?.(p);
+        handlers.onDone?.({ ...p, usage: p.usage ?? null });
         break;
       }
       case "error": {

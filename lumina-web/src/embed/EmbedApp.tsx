@@ -1,9 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import SoulSphere from "../soul/SoulSphere.js";
-import type { OrbState } from "../soul/orb.js";
 import ChatView from "../components/ChatView.js";
-import { api, store, type CareInfo, type ChatTurn, type Mood } from "../lib/api.js";
-import { speak, stopSpeaking, type SpeakHandle } from "../lib/speech.js";
+import { api, store } from "../lib/api.js";
+import { useChatThread } from "../lib/useChatThread.js";
 import { cssFor } from "../soul/palette.js";
 
 interface EmbedConfig {
@@ -37,16 +36,32 @@ export default function EmbedApp() {
   const [failed, setFailed] = useState("");
   const [preset, setPreset] = useState<EmbedConfig | null>(null);
   const [open, setOpen] = useState(() => queryParams().isPopup); // popup 直接满窗展开
-  const [turns, setTurns] = useState<ChatTurn[]>([]);
-  const [mood, setMood] = useState<Mood | null>(null);
-  const [orbState, setOrbState] = useState<OrbState>("idle");
-  const [streamCare, setStreamCare] = useState<CareInfo | null>(null);
-  const [speakingIndex, setSpeakingIndex] = useState<number | null>(null);
   const [unread, setUnread] = useState(false);
-  const speechHandleRef = useRef<SpeakHandle | null>(null);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const pendingAutoReadRef = useRef<string | null>(null);
   const isPopup = queryParams().isPopup;
+
+  // 与主站同一份对话状态机；差异都在 options 里：不记心情轨迹、不调服务端 TTS、
+  // 收起时安静地攒未读、没有 toast 就只有 console。
+  const {
+    turns,
+    mood,
+    care,
+    orbState,
+    speakingIndex,
+    setTurns,
+    setMood,
+    stopAll,
+    handlers,
+  } = useChatThread({
+    serverTts: false,
+    trackMarks: false,
+    onFinished: () => {
+      if (!open) setUnread(true);
+    },
+    onError: (msg) => {
+      if (open) console.warn("[lumina]", msg);
+    },
+    canAutoRead: () => open,
+  });
 
   const toggle = useCallback(
     (next?: boolean) => {
@@ -66,11 +81,8 @@ export default function EmbedApp() {
   // 展开/收起 → 通知宿主加载器调整 iframe 尺寸；收起时停掉朗读
   useEffect(() => {
     notifyResize(open);
-    if (!open) {
-      stopSpeaking();
-      speechHandleRef.current?.stop();
-    }
-  }, [open]);
+    if (!open) stopAll();
+  }, [open, stopAll]);
 
   // ── 启动：拉取预设公开配置 → 建访客会话 → 恢复历史 ──
   useEffect(() => {
@@ -109,124 +121,7 @@ export default function EmbedApp() {
         setFailed(e instanceof Error ? e.message : "连接失败");
       }
     })();
-  }, []);
-
-  // ── 语音 ──
-  const settleSpeak = useCallback(() => {
-    setSpeakingIndex(null);
-    setOrbState((s) => (s === "speaking" ? "idle" : s));
-  }, []);
-
-  const startSpeak = useCallback(
-    (text: string, index: number) => {
-      stopSpeaking();
-      speechHandleRef.current?.stop();
-      audioRef.current?.pause();
-      setSpeakingIndex(index);
-      setOrbState("speaking");
-      speechHandleRef.current = speak(text, {
-        voiceURI: store.voiceURI || undefined,
-        onBoundary: () => undefined,
-        onEnd: settleSpeak,
-      });
-    },
-    [settleSpeak],
-  );
-
-  const onSpeak = useCallback(
-    (text: string, index: number | null) => {
-      if (index === null) {
-        stopSpeaking();
-        setSpeakingIndex(null);
-        setOrbState((s) => (s === "speaking" ? "idle" : s));
-        return;
-      }
-      startSpeak(text, index);
-    },
-    [startSpeak],
-  );
-
-  // ── 对话回调（与主站同构）──
-  const onUserTurn = useCallback((content: string) => {
-    setStreamCare(null);
-    setTurns((ts) => [...ts, { role: "user", content }]);
-  }, []);
-
-  const onAssistantDelta = useCallback((_chunk: string, full: string) => {
-    setTurns((ts) => {
-      const lastTs = ts.at(-1);
-      if (lastTs?.role === "assistant") {
-        return [...ts.slice(0, -1), { role: "assistant", content: full }];
-      }
-      return [...ts, { role: "assistant", content: full }];
-    });
-  }, []);
-
-  const onAssistantMood = useCallback((m: Mood | null) => {
-    if (!m) return;
-    setMood(m);
-  }, []);
-
-  const onAssistantCare = useCallback((c: CareInfo | null) => {
-    setStreamCare(c);
-  }, []);
-
-  const onAssistantDone = useCallback((finalText: string, _source: string | null, care: CareInfo | null) => {
-    setTurns((ts) => {
-      const lastTs = ts.at(-1);
-      if (lastTs?.role === "assistant") {
-        return [...ts.slice(0, -1), { role: "assistant", content: finalText, care }];
-      }
-      return ts;
-    });
-    // 与主站对齐：无论是否带 care，流式卡都要清掉（卡片已落库随消息展示）
-    setStreamCare(null);
-    if (!open) setUnread(true);
-    if (store.autoRead) pendingAutoReadRef.current = finalText;
-  }, [open]);
-
-  const onError = useCallback((msg: string) => {
-    if (open) console.warn("[lumina]", msg);
-  }, [open]);
-
-  /** 与主站同构：重新生成前撤掉旧回复，编辑上一条则替换文本 */
-  const onRegenerateStart = useCallback(() => {
-    setStreamCare(null);
-    stopSpeaking();
-    speechHandleRef.current?.stop();
-    setSpeakingIndex(null);
-    setTurns((ts) => {
-      const next = [...ts];
-      while (next.length > 0 && next[next.length - 1]!.role === "assistant") next.pop();
-      return next;
-    });
-  }, []);
-
-  const onEditLastUser = useCallback((text: string) => {
-    setStreamCare(null);
-    stopSpeaking();
-    speechHandleRef.current?.stop();
-    setSpeakingIndex(null);
-    setTurns((ts) => {
-      let i = ts.length - 1;
-      while (i >= 0 && ts[i]!.role === "assistant") i--;
-      if (i < 0) return ts;
-      const next = ts.slice(0, i);
-      next.push({ role: "user", content: text });
-      return next;
-    });
-  }, []);
-
-  // 自动朗读（与主站一致的防循环校验）
-  useEffect(() => {
-    const pending = pendingAutoReadRef.current;
-    if (!pending) return;
-    const last = turns.at(-1);
-    if (last?.role === "assistant" && last.content === pending) {
-      pendingAutoReadRef.current = null;
-      if (open) startSpeak(last.content, turns.length - 1);
-    }
-  }, [turns, open, startSpeak]);
+  }, [setTurns, setMood]);
 
   // ── 收起态：气泡（iframe 已是深色圆形卡片，这里只画光球）──
   if (!open) {
@@ -309,18 +204,18 @@ export default function EmbedApp() {
           )}
           <ChatView
             turns={turns}
-            care={streamCare}
+            care={care}
             speakingIndex={speakingIndex}
-            onSpeak={onSpeak}
-            onUserTurn={onUserTurn}
-            onAssistantDelta={onAssistantDelta}
-            onAssistantMood={onAssistantMood}
-            onAssistantCare={onAssistantCare}
-            onAssistantDone={onAssistantDone}
-            onRegenerateStart={onRegenerateStart}
-            onEditLastUser={onEditLastUser}
-            onStateChange={setOrbState}
-            onError={onError}
+            onSpeak={handlers.onSpeak}
+            onUserTurn={handlers.onUserTurn}
+            onAssistantDelta={handlers.onAssistantDelta}
+            onAssistantMood={handlers.onAssistantMood}
+            onAssistantCare={handlers.onAssistantCare}
+            onAssistantDone={handlers.onAssistantDone}
+            onRegenerateStart={handlers.onRegenerateStart}
+            onEditLastUser={handlers.onEditLastUser}
+            onStateChange={handlers.onStateChange}
+            onError={handlers.onError}
           />
         </div>
       )}

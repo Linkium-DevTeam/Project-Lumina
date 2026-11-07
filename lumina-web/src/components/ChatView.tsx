@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
-import { chatStream, type CareInfo, type ChatTurn, type TurnMode } from "../lib/api.js";
+import { chatStream, type CareInfo, type ChatTurn, type TurnMode, type UsageInfo } from "../lib/api.js";
 import type { OrbState } from "../soul/orb.js";
 import CareCard from "./CareCard.js";
 import { IconArrowDown, IconCheck, IconCopy, IconEdit, IconRefresh, IconVolume } from "./icons.js";
@@ -14,7 +14,12 @@ interface Props {
   onAssistantDelta: (chunk: string, full: string) => void;
   onAssistantMood: (mood: import("../lib/api.js").Mood | null) => void;
   onAssistantCare: (care: CareInfo | null) => void;
-  onAssistantDone: (finalText: string, source: string | null, care: CareInfo | null) => void;
+  onAssistantDone: (
+    finalText: string,
+    source: string | null,
+    care: CareInfo | null,
+    usage: UsageInfo | null,
+  ) => void;
   /** 重新生成前：把最后一条助手回复从界面上撤掉 */
   onRegenerateStart: () => void;
   /** 编辑上一条提问：替换文本并撤掉旧回复 */
@@ -242,6 +247,16 @@ const MemoTurn = memo(function MemoTurn({
                   <span className="hidden sm:inline">重新生成</span>
                 </button>
               )}
+              {/* 上游回传的 token 用量：悬停时才露出来，不抢正文注意力 */}
+              {turn.usage && (
+                <span
+                  className="ml-1 text-[10px] tabular-nums text-white/22"
+                  title={`输入 ${turn.usage.promptTokens} tokens · 输出 ${turn.usage.completionTokens} tokens`}
+                  aria-label={`本轮用量：输入 ${turn.usage.promptTokens}，输出 ${turn.usage.completionTokens} tokens`}
+                >
+                  {turn.usage.promptTokens + turn.usage.completionTokens} tokens
+                </span>
+              )}
             </div>
           )}
         </div>
@@ -374,7 +389,12 @@ export default function ChatView({
             onCare: (c) => onAssistantCare(c),
             onDone: (info) => {
               flushDelta();
-              onAssistantDone(info.text || fullRef.current, info.source, info.care ?? null);
+              onAssistantDone(
+                info.text || fullRef.current,
+                info.source,
+                info.care ?? null,
+                info.usage ?? null,
+              );
               setStreaming(false);
               streamingRef.current = false;
               onStateChange("idle");
