@@ -163,7 +163,7 @@ event: delta  data: {"text":"——吸——。"}
 …
 event: mood   data: {"emotion":"anxious","intensity":0.7}
 event: care   data: {"level":"urgent","minor":true}          ← 仅当模型检出危机信号
-event: done   data: {"provider":"deepseek","model":"deepseek-chat","source":"own","messageId":42,"text":"全文…","care":{"level":"urgent"}}
+event: done   data: {"provider":"deepseek","model":"deepseek-chat","source":"own","messageId":42,"text":"全文…","care":{"level":"urgent"},"usage":{"promptTokens":45,"completionTokens":32}}
 ```
 
 - `delta` 已服务端过滤：情绪/救助标签行（含未成形前缀）不会出现。
@@ -199,12 +199,28 @@ curl -X POST http://localhost:8787/api/v1/chat \
 旧回复在新回复**成功生成后**才删除（同一事务内完成），所以生成失败不会把原来的答案弄丢；
 若流式过程中途断开，旧回复同样保留，客户端重试即可。
 
+### 4.4 用量（usage）
+
+`usage` 直接取自上游回传，单位 token：
+
+| 协议 | 来源字段 | 备注 |
+|---|---|---|
+| openai | `usage.prompt_tokens` / `completion_tokens` | 流式默认不在响应里带 usage，服务端会加 `stream_options.include_usage`；上游不认该字段时自动去掉重试 |
+| anthropic | `usage.input_tokens` / `output_tokens` | 流式分 `message_start`（输入）与 `message_delta`（输出）两处；缓存命中/写入的 token 计入 `promptTokens` |
+| gemini | `usageMetadata.promptTokenCount` / `candidatesTokenCount` | 只给 `totalTokenCount` 时用总数减 prompt 还原输出 |
+
+上游没报用量（部分自建网关、Ollama 等）时字段为 `null`，**不会**用估算值冒充。
+
 ## 5. 心情轨迹与存档
 
 ```bash
 curl "http://localhost:8787/api/v1/moods?limit=24" -H "Authorization: Bearer $TOKEN"
 curl "http://localhost:8787/api/v1/moods/logs?limit=50" -H "Authorization: Bearer $TOKEN"
+# → { "logs": [ { "role": "assistant", "content": "…", "care": null,
+#                 "usage": { "promptTokens": 45, "completionTokens": 32 } } ] }
 ```
+
+助手回复的 `usage` 与对话接口一致（历史记录里同样保留）；用户消息与更早的历史为 `null`。
 
 ### 清空对话存档（"新的开始"）
 

@@ -24,7 +24,8 @@ const MAX_BODY_BYTES = 65536;
 const SECURITY_HEADERS: Record<string, string> = {
   // 注意：embed.html 需要被第三方站点 iframe 嵌入，故不设 X-Frame-Options
   "Content-Security-Policy":
-    "default-src 'self'; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; connect-src 'self'",
+    // img-src 允许 data:——favicon 与内联 SVG 图标走的是 data URI
+    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; connect-src 'self'",
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
 };

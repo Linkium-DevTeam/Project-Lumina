@@ -83,6 +83,7 @@ export interface ChatResultDto {
  *  delta   → { text }
  *  mood    → { emotion, intensity }
  *  care    → { level, minor? }（仅在模型检出危机信号时出现）
- *  done    → { provider, model, source, messageId, text, care }（不含 usage：流式上游不回传）
+ *  done    → { provider, model, source, messageId, text, care, usage }
+ *            usage 为 { promptTokens, completionTokens }；上游不报用量时为 null
  *  error   → { code, message }
  */

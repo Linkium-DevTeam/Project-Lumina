@@ -8,6 +8,7 @@ import { parseReply, visibleSoFar } from "../emotion.js";
 import { routeAndCall, routeAndStream, type RouteMeta } from "../router.js";
 import { isClientAbort, type ChatMessage } from "../provider.js";
 import { isEmotion } from "../types.js";
+import type { Usage } from "../types.js";
 import type { Env } from "../env.js";
 import { requireAuth } from "./auth.js";
 
@@ -182,6 +183,7 @@ function commitAssistantLog(
   meta: { provider?: string; source?: string },
   mood: { emotion: string; intensity: number },
   care: unknown,
+  usage: Usage | null,
 ): ChatLogRow {
   return withTx(() => {
     if (turn.userLogId === null) addLog(userId, "user", turn.content);
@@ -193,6 +195,8 @@ function commitAssistantLog(
       emotion: mood.emotion,
       intensity: mood.intensity,
       care: care ? JSON.stringify(care) : null,
+      promptTokens: usage?.promptTokens ?? null,
+      completionTokens: usage?.completionTokens ?? null,
     });
   });
 }
@@ -231,7 +235,7 @@ chatRoutes.post("/", async (c) => {
   const result = await routeAndCall(routeContext(c, body), turn.messages, c.req.raw.signal);
   const { text, mood, care } = parseReply(result.text);
 
-  commitAssistantLog(user.id, turn, text, result.meta, mood, care);
+  commitAssistantLog(user.id, turn, text, result.meta, mood, care, result.usage);
 
   return c.json({
     success: true,
@@ -262,6 +266,7 @@ chatRoutes.post("/stream", async (c) => {
 
   return streamSSE(c, async (sse) => {
     let meta: RouteMeta | null = null;
+    let usage: Usage | null = null;
     let full = "";
     let sent = "";
     let closed = false;
@@ -275,6 +280,9 @@ chatRoutes.post("/stream", async (c) => {
         if (ev.type === "meta") {
           meta = ev.meta;
           await sse.writeSSE({ event: "meta", data: JSON.stringify(ev.meta) });
+        } else if (ev.type === "usage") {
+          // 不单独发事件：用量属于"本轮结果"，跟 done 一起给，少一条 SSE
+          usage = ev.usage;
         } else if (ev.type === "delta") {
           full += ev.text;
           const vis = visibleSoFar(full);
@@ -305,6 +313,7 @@ chatRoutes.post("/stream", async (c) => {
         },
         mood,
         care,
+        usage,
       );
       await sse.writeSSE({
         event: "done",
@@ -315,6 +324,7 @@ chatRoutes.post("/stream", async (c) => {
           messageId: log.id,
           text,
           care,
+          usage,
         }),
       });
     } catch (e) {

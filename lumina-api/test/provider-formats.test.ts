@@ -3,10 +3,13 @@ import {
   callChat,
   callChatStream,
   isClientAbort,
+  readUsage,
   sanitizeUpstreamError,
   validateUpstreamUrl,
   type CallOptions,
+  type StreamEvent,
 } from "../src/provider.js";
+import type { Usage } from "../src/types.js";
 import { BizError } from "../src/errors.js";
 
 /** 测试夹具：运行时生成，非真实凭据。 */
@@ -67,6 +70,17 @@ function sseFetch(lines: string[]): void {
   vi.stubGlobal("fetch", vi.fn(async () => new Response(stream, { status: 200 })));
 }
 
+/** 把流式事件收成「正文 + 用量」，避免每个用例重复写循环。 */
+async function collect(gen: AsyncGenerator<StreamEvent>): Promise<{ text: string; usage: Usage | null }> {
+  let text = "";
+  let usage: Usage | null = null;
+  for await (const ev of gen) {
+    if (ev.type === "delta") text += ev.text;
+    else usage = ev.usage;
+  }
+  return { text, usage };
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
 });
@@ -91,9 +105,65 @@ describe("openai 格式", () => {
       'data: {"choices":[{"delta":{"content":"——吸"}}]}\n\n',
       "data: [DONE]\n\n",
     ]);
-    const out: string[] = [];
-    for await (const d of callChatStream(baseOpts())) out.push(d);
-    expect(out.join("")).toBe("先呼——吸");
+    const { text } = await collect(callChatStream(baseOpts()));
+    expect(text).toBe("先呼——吸");
+  });
+
+  it("流式末尾带回 usage，并请求 stream_options.include_usage", async () => {
+    const captured: Array<Record<string, unknown>> = [];
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const enc = new TextEncoder();
+        controller.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"嗯"}}]}\n\n'));
+        controller.enqueue(
+          enc.encode('data: {"choices":[],"usage":{"prompt_tokens":45,"completion_tokens":32}}\n\n'),
+        );
+        controller.enqueue(enc.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: { body?: string }) => {
+        captured.push(JSON.parse(init?.body ?? "{}"));
+        return new Response(stream, { status: 200 });
+      }),
+    );
+
+    const { text, usage } = await collect(callChatStream(baseOpts()));
+    expect(text).toBe("嗯");
+    expect(usage).toEqual({ promptTokens: 45, completionTokens: 32 });
+    expect(captured[0]!.stream_options).toEqual({ include_usage: true });
+  });
+
+  it("上游不认 stream_options 时去掉该字段重试一次", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    let call = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: { body?: string }) => {
+        bodies.push(JSON.parse(init?.body ?? "{}"));
+        call += 1;
+        if (call === 1) {
+          return new Response(
+            JSON.stringify({ error: { message: "Unrecognized request argument: stream_options" } }),
+            { status: 400 },
+          );
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"好"}}]}\n\n'));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200 });
+      }),
+    );
+
+    const { text } = await collect(callChatStream(baseOpts()));
+    expect(text).toBe("好");
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1]!.stream_options).toBeUndefined();
   });
 });
 
@@ -119,9 +189,19 @@ describe("anthropic 格式", () => {
       'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"晚"}}\n\n',
       'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"安"}}\n\n',
     ]);
-    const out: string[] = [];
-    for await (const d of callChatStream(baseOpts({ format: "anthropic" }))) out.push(d);
-    expect(out.join("")).toBe("晚安");
+    const { text } = await collect(callChatStream(baseOpts({ format: "anthropic" })));
+    expect(text).toBe("晚安");
+  });
+
+  it("流式用量分两处上报（message_start 的 input + message_delta 的 output）", async () => {
+    sseFetch([
+      'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":120,"output_tokens":1}}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"嗯"}}\n\n',
+      'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":48}}\n\n',
+    ]);
+    const { text, usage } = await collect(callChatStream(baseOpts({ format: "anthropic" })));
+    expect(text).toBe("嗯");
+    expect(usage).toEqual({ promptTokens: 120, completionTokens: 48 });
   });
 });
 
@@ -160,12 +240,66 @@ describe("gemini 格式", () => {
       'data: {"candidates":[{"content":{"parts":[{"text":"早"}]}}]}\n\n',
       'data: {"candidates":[{"content":{"parts":[{"text":"安"}]}}]}\n\n',
     ]);
-    const out: string[] = [];
-    for await (const d of callChatStream(
-      baseOpts({ format: "gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta" }),
-    ))
-      out.push(d);
-    expect(out.join("")).toBe("早安");
+    const { text } = await collect(
+      callChatStream(
+        baseOpts({ format: "gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta" }),
+      ),
+    );
+    expect(text).toBe("早安");
+  });
+
+  it("usageMetadata 换算成 prompt/completion", async () => {
+    sseFetch([
+      'data: {"candidates":[{"content":{"parts":[{"text":"早"}]}}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":7,"totalTokenCount":19}}\n\n',
+    ]);
+    const { usage } = await collect(
+      callChatStream(
+        baseOpts({ format: "gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta" }),
+      ),
+    );
+    expect(usage).toEqual({ promptTokens: 12, completionTokens: 7 });
+  });
+});
+
+describe("用量解析", () => {
+  it("openai 兼容字段（含 input/output 命名）", () => {
+    expect(readUsage("openai", { usage: { prompt_tokens: 10, completion_tokens: 5 } })).toEqual({
+      promptTokens: 10,
+      completionTokens: 5,
+    });
+    expect(readUsage("openai", { usage: { input_tokens: 8, output_tokens: 3 } })).toEqual({
+      promptTokens: 8,
+      completionTokens: 3,
+    });
+  });
+
+  it("anthropic 把缓存命中算进 prompt", () => {
+    expect(
+      readUsage("anthropic", {
+        usage: { input_tokens: 100, output_tokens: 40, cache_read_input_tokens: 900 },
+      }),
+    ).toEqual({ promptTokens: 1000, completionTokens: 40 });
+  });
+
+  it("gemini 只给 total 时用总数减 prompt 还原 completion", () => {
+    expect(
+      readUsage("gemini", { usageMetadata: { promptTokenCount: 12, totalTokenCount: 30 } }),
+    ).toEqual({ promptTokens: 12, completionTokens: 18 });
+  });
+
+  it("上游没报用量时返回 null，而不是伪造 0", () => {
+    expect(readUsage("openai", { choices: [] })).toBeNull();
+    expect(readUsage("anthropic", { usage: {} })).toBeNull();
+    expect(readUsage("gemini", {})).toBeNull();
+  });
+
+  it("非流式 callChat 也带出 usage", async () => {
+    captureFetch({
+      choices: [{ message: { content: "在。" } }],
+      usage: { prompt_tokens: 7, completion_tokens: 2 },
+    });
+    const r = await callChat(baseOpts());
+    expect(r.usage).toEqual({ promptTokens: 7, completionTokens: 2 });
   });
 });
 

@@ -75,9 +75,10 @@ const SCHEMA = [
     source      TEXT,
     emotion     TEXT,
     intensity   REAL,
+    prompt_tokens     INTEGER,
+    completion_tokens INTEGER,
     created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
-  )`,
-  `CREATE TABLE IF NOT EXISTS embeds (
+  )`,  `CREATE TABLE IF NOT EXISTS embeds (
     id          TEXT PRIMARY KEY,
     label       TEXT NOT NULL DEFAULT '',
     provider    TEXT NOT NULL,
@@ -106,6 +107,13 @@ if (!keyCols.some((c) => c.name === "format")) {
 const logCols = db.prepare("PRAGMA table_info(chat_logs)").all() as Array<{ name: string }>;
 if (!logCols.some((c) => c.name === "care")) {
   run("ALTER TABLE chat_logs ADD COLUMN care TEXT");
+}
+// 上游回传的用量：只做统计展示，缺失（很多兼容实现不报）就留 NULL
+if (!logCols.some((c) => c.name === "prompt_tokens")) {
+  run("ALTER TABLE chat_logs ADD COLUMN prompt_tokens INTEGER");
+}
+if (!logCols.some((c) => c.name === "completion_tokens")) {
+  run("ALTER TABLE chat_logs ADD COLUMN completion_tokens INTEGER");
 }
 const userCols = db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>;
 if (!userCols.some((c) => c.name === "embed_preset_id")) {
@@ -178,6 +186,8 @@ export interface ChatLogRow {
   emotion: string | null;
   intensity: number | null;
   care: string | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
   created_at: string;
 }
 
@@ -380,12 +390,14 @@ export function addLog(
     emotion?: string;
     intensity?: number;
     care?: string | null;
+    promptTokens?: number | null;
+    completionTokens?: number | null;
   },
 ): ChatLogRow {
   const r = db
     .prepare(
-      `INSERT INTO chat_logs (user_id, role, content, provider, source, emotion, intensity, care)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO chat_logs (user_id, role, content, provider, source, emotion, intensity, care, prompt_tokens, completion_tokens)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       userId,
@@ -396,6 +408,8 @@ export function addLog(
       extra?.emotion ?? null,
       extra?.intensity ?? null,
       extra?.care ?? null,
+      extra?.promptTokens ?? null,
+      extra?.completionTokens ?? null,
     );
   return db.prepare("SELECT * FROM chat_logs WHERE id = ?").get(r.lastInsertRowid) as unknown as ChatLogRow;
 }

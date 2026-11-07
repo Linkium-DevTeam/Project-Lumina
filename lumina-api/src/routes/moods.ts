@@ -50,12 +50,15 @@ moodRoutes.get("/logs", (c) => {
   const limit = parseLimit(c.req.query("limit"), 50, 200);
   const rows = db
     .prepare(
-      "SELECT role, content, care, created_at FROM chat_logs WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+      "SELECT role, content, care, prompt_tokens, completion_tokens, created_at FROM chat_logs " +
+        "WHERE user_id = ? ORDER BY id DESC LIMIT ?",
     )
     .all(userId, limit) as Array<{
     role: "user" | "assistant";
     content: string;
     care: string | null;
+    prompt_tokens: number | null;
+    completion_tokens: number | null;
     created_at: string;
   }>;
   return c.json({
@@ -67,6 +70,14 @@ moodRoutes.get("/logs", (c) => {
         role: r.role,
         content: r.content,
         care: r.care ? safeParseCare(r.care) : null,
+        // 只有助手回复带用量；早于该功能的历史记录与不报用量的上游为 null
+        usage:
+          r.prompt_tokens === null && r.completion_tokens === null
+            ? null
+            : {
+                promptTokens: r.prompt_tokens ?? 0,
+                completionTokens: r.completion_tokens ?? 0,
+              },
       })),
     },
   });

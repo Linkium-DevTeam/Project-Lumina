@@ -1,6 +1,7 @@
 import { isIP } from "node:net";
 import { config, providerDefault } from "./config.js";
 import { BizError, Errors } from "./errors.js";
+import type { Usage } from "./types.js";
 
 export type ApiFormat = "openai" | "anthropic" | "gemini";
 
@@ -184,7 +185,7 @@ interface WireRequest {
   body: unknown;
 }
 
-function buildOpenAI(o: CallOptions, stream: boolean): WireRequest {
+function buildOpenAI(o: CallOptions, stream: boolean, includeUsage: boolean): WireRequest {
   return {
     url: openaiEndpoint(o.baseUrl),
     headers: { "content-type": "application/json", authorization: `Bearer ${o.apiKey}` },
@@ -194,6 +195,9 @@ function buildOpenAI(o: CallOptions, stream: boolean): WireRequest {
       temperature: o.temperature ?? 0.9,
       max_tokens: o.maxTokens ?? 1024,
       stream,
+      // OpenAI 默认不在流里回传 usage，需要显式声明；不认这个字段的
+      // 兼容实现会在 400 里报错，届时去掉重试一次（见 callChatStream）。
+      ...(stream && includeUsage ? { stream_options: { include_usage: true } } : {}),
     },
   };
 }
@@ -247,15 +251,87 @@ function buildGemini(o: CallOptions, stream: boolean): WireRequest {
   };
 }
 
-function buildRequest(o: CallOptions, stream: boolean): WireRequest {
+function buildRequest(o: CallOptions, stream: boolean, includeUsage = true): WireRequest {
   switch (o.format) {
     case "anthropic":
       return buildAnthropic(o, stream);
     case "gemini":
       return buildGemini(o, stream);
     default:
-      return buildOpenAI(o, stream);
+      return buildOpenAI(o, stream, includeUsage);
   }
+}
+
+// ── 用量解析 ──
+//
+// 三家协议的字段名各不相同，且流式与阻塞式的结构也有差异：
+//   openai     : usage.prompt_tokens / completion_tokens
+//   anthropic  : usage.input_tokens / output_tokens（流式还分 message_start / message_delta 两处，
+//                并额外给出 cache_read / cache_creation 两个缓存计费项）
+//   gemini     : usageMetadata.promptTokenCount / candidatesTokenCount
+// 任何一个字段缺失都当作「上游没报」，返回 null 而不是 0——0 会让前端误以为真的免费。
+
+function nonNegative(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.round(v) : null;
+}
+
+function pick(a: unknown, b: unknown, c?: unknown): number | null {
+  const first = nonNegative(a);
+  if (first !== null) return first;
+  const second = nonNegative(b);
+  if (second !== null) return second;
+  return nonNegative(c);
+}
+
+export function readUsage(format: ApiFormat, json: unknown): Usage | null {
+  const j = json as {
+    usage?: Record<string, unknown> | null;
+    message?: { usage?: Record<string, unknown> | null };
+    usageMetadata?: Record<string, unknown> | null;
+  };
+
+  if (format === "anthropic") {
+    // message_start 把 usage 挂在 message 下，message_delta 挂在顶层
+    const u = j.usage ?? j.message?.usage;
+    if (!u) return null;
+    const input = nonNegative(u.input_tokens);
+    const output = nonNegative(u.output_tokens);
+    if (input === null && output === null) return null;
+    // 缓存命中的 input 单独计费，一起算进 prompt 总量更接近账单
+    const cached = (nonNegative(u.cache_read_input_tokens) ?? 0) + (nonNegative(u.cache_creation_input_tokens) ?? 0);
+    return { promptTokens: (input ?? 0) + cached, completionTokens: output ?? 0 };
+  }
+
+  if (format === "gemini") {
+    const u = j.usageMetadata;
+    if (!u) return null;
+    const prompt = pick(u.promptTokenCount, u.prompt_token_count);
+    const candidates = pick(u.candidatesTokenCount, u.candidates_token_count);
+    const total = pick(u.totalTokenCount, u.total_token_count);
+    if (prompt === null && candidates === null && total === null) return null;
+    // 老版本只给 totalTokenCount：用总数减 prompt 还原 completion
+    const completion = candidates ?? Math.max(0, (total ?? 0) - (prompt ?? 0));
+    return { promptTokens: prompt ?? 0, completionTokens: completion };
+  }
+
+  const u = j.usage;
+  if (!u) return null;
+  // 部分 OpenAI 兼容实现用 input/output 命名（新版官方文档也接受）
+  const prompt = pick(u.prompt_tokens, u.input_tokens);
+  const completion = pick(u.completion_tokens, u.output_tokens);
+  if (prompt === null && completion === null) return null;
+  return { promptTokens: prompt ?? 0, completionTokens: completion ?? 0 };
+}
+
+/** 流式输出：正文增量与用量各走一条，用量通常只在末尾出现一次。 */
+export type StreamEvent = { type: "delta"; text: string } | { type: "usage"; usage: Usage };
+
+/** 合并多次上报的用量（流式分片各自只带一部分）。 */
+function mergeUsage(prev: Usage | null, next: Usage): Usage {
+  return {
+    promptTokens: Math.max(prev?.promptTokens ?? 0, next.promptTokens),
+    completionTokens: Math.max(prev?.completionTokens ?? 0, next.completionTokens),
+  };
 }
 
 function openaiDelta(json: unknown): string {
@@ -369,7 +445,7 @@ const REDIRECT_ERROR = "上游返回重定向（已拒绝跟随）";
 /** 非流式调用（按 format 适配）。失败抛 BizError，由路由层决定降级。 */
 export async function callChat(
   opts: CallOptions,
-): Promise<{ text: string; usage: { promptTokens: number; completionTokens: number } | null }> {
+): Promise<{ text: string; usage: Usage | null }> {
   const wire = buildRequest(opts, false);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 60_000);
@@ -389,7 +465,7 @@ export async function callChat(
     }
     if (!res.ok) throw upstreamFailure(res.status, await readError(opts.format, res));
     const json = await res.json();
-    return { text: textOf(opts.format, json), usage: null };
+    return { text: textOf(opts.format, json), usage: readUsage(opts.format, json) };
   } catch (e) {
     if (isClientAbort(e)) throw e;
     if (opts.signal?.aborted === true) throw new ClientAbortError();
@@ -406,22 +482,39 @@ export async function callChat(
   }
 }
 
-/** 流式调用：统一产出文本增量，SSE 事件格式差异在各自解析器内消化。 */
-export async function* callChatStream(opts: CallOptions): AsyncGenerator<string> {
-  const wire = buildRequest(opts, true);
+const USAGE_UNSUPPORTED_RE = /stream_options|include_usage|unknown\s*(?:field|parameter|argument)/i;
+
+/**
+ * 流式调用：正文增量与用量都从同一条 SSE 里解析出来。
+ * 各协议的差异（OpenAI 的 choices[].delta、Anthropic 的 content_block_delta、
+ * Gemini 的 candidates[].parts、以及各自的 usage 结构）在解析器内消化。
+ */
+export async function* callChatStream(opts: CallOptions): AsyncGenerator<StreamEvent> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 120_000);
   const onAbort = () => controller.abort();
   opts.signal?.addEventListener("abort", onAbort, { once: true });
   let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
-  try {
-    const res = await fetch(wire.url, {
+
+  const post = (includeUsage: boolean): Promise<Response> => {
+    const wire = buildRequest(opts, true, includeUsage);
+    return fetch(wire.url, {
       method: "POST",
       headers: wire.headers,
       body: JSON.stringify(wire.body),
       signal: controller.signal,
       redirect: "error",
     });
+  };
+
+  try {
+    let res = await post(true);
+    // 兼容实现可能不认 stream_options：只在 400 且明确提示该字段时才去掉重试一次
+    if (!res.ok && res.status === 400 && opts.format === "openai") {
+      const msg = await readError(opts.format, res);
+      if (!USAGE_UNSUPPORTED_RE.test(msg)) throw upstreamFailure(400, msg);
+      res = await post(false);
+    }
     if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
       throw Errors.upstream(REDIRECT_ERROR, { category: "REDIRECT" });
     }
@@ -430,7 +523,11 @@ export async function* callChatStream(opts: CallOptions): AsyncGenerator<string>
     reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
-    for (;;) {
+    // 流式用量分散在多条事件里（Anthropic 分 message_start/message_delta，
+    // Gemini 每个 chunk 都带一份累计值），逐条取最大值合并，最后统一上报。
+    let usage: Usage | null = null;
+
+    readLoop: for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
       buf += decoder.decode(value, { stream: true });
@@ -440,15 +537,19 @@ export async function* callChatStream(opts: CallOptions): AsyncGenerator<string>
         buf = buf.slice(idx + 1);
         if (!line.startsWith("data:")) continue;
         const payload = line.slice(5).trim();
-        if (payload === "[DONE]") return;
+        if (payload === "[DONE]") break readLoop;
         try {
-          const delta = deltaOf(opts.format, JSON.parse(payload));
-          if (delta) yield delta;
+          const json = JSON.parse(payload);
+          const u = readUsage(opts.format, json);
+          if (u) usage = mergeUsage(usage, u);
+          const delta = deltaOf(opts.format, json);
+          if (delta) yield { type: "delta", text: delta };
         } catch {
           // 忽略无法解析的心跳/杂项行
         }
       }
     }
+    if (usage) yield { type: "usage", usage };
   } catch (e) {
     if (isClientAbort(e)) throw e;
     if (opts.signal?.aborted === true) throw new ClientAbortError();

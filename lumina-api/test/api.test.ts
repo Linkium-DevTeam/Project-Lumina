@@ -35,6 +35,10 @@ function stubUpstream(): void {
                 enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: c } }] })}\n\n`),
               );
             }
+            // 与真实上游一致：末尾单独一条只带 usage 的 chunk
+            controller.enqueue(
+              enc.encode('data: {"choices":[],"usage":{"prompt_tokens":45,"completion_tokens":32}}\n\n'),
+            );
             controller.enqueue(enc.encode("data: [DONE]\n\n"));
             controller.close();
           },
@@ -44,9 +48,13 @@ function stubUpstream(): void {
           headers: { "content-type": "text/event-stream" },
         });
       }
-      return new Response(JSON.stringify({ choices: [{ message: { content: reply } }] }), {
-        status: 200,
-      });
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: reply } }],
+          usage: { prompt_tokens: 45, completion_tokens: 32 },
+        }),
+        { status: 200 },
+      );
     }) as typeof fetch,
   );
 }
@@ -236,13 +244,21 @@ describe("lumina api", () => {
       history: [],
     });
     const data = await json<
-      Envelope<{ text: string; mood: { emotion: string }; source: string; provider: string }>
+      Envelope<{
+        text: string;
+        mood: { emotion: string };
+        source: string;
+        provider: string;
+        usage: { promptTokens: number; completionTokens: number } | null;
+      }>
     >(res);
     expect(data.success).toBe(true);
     expect(data.data.text).not.toContain("[[mood]]");
     expect(data.data.text.length).toBeGreaterThan(4);
     expect(data.data.mood.emotion).toBeTruthy();
     expect(["mock", "own", "pool"]).toContain(data.data.source);
+    // 文档承诺的 token 计量：不再恒为 null
+    expect(data.data.usage).toEqual({ promptTokens: 45, completionTokens: 32 });
   });
 
   it("上游 401 会累计 Key 的 fail_count（坏 Key 才会被逐步淘汰）", async () => {
@@ -299,14 +315,37 @@ describe("lumina api", () => {
     const done = JSON.parse(events.find((e) => e.event === "done")!.data) as {
       text: string;
       care: { level: string } | null;
+      usage: { promptTokens: number; completionTokens: number } | null;
     };
     expect(done.text).not.toContain("[[mood]]");
     expect(done.care).toBeNull();
+    // 用量随 done 一起下发，并落库（见下一个用例）
+    expect(done.usage).toEqual({ promptTokens: 45, completionTokens: 32 });
 
     const mood = JSON.parse(events.find((e) => e.event === "mood")!.data) as {
       emotion: string;
     };
     expect(mood.emotion).toBe("anxious");
+  });
+
+  it("用量落库：存档接口也能读回 token 计量", async () => {
+    const logs = await json<
+      Envelope<{
+        logs: Array<{ role: string; usage: { promptTokens: number; completionTokens: number } | null }>;
+      }>
+    >(await api("GET", "/api/v1/moods/logs?limit=6"));
+    const assistant = logs.data.logs.filter((l) => l.role === "assistant");
+    expect(assistant.length).toBeGreaterThan(0);
+    const last = assistant[assistant.length - 1]!;
+    expect(last.usage).toEqual({ promptTokens: 45, completionTokens: 32 });
+
+    const row = db
+      .prepare(
+        "SELECT prompt_tokens, completion_tokens FROM chat_logs WHERE role = 'assistant' ORDER BY id DESC LIMIT 1",
+      )
+      .get() as { prompt_tokens: number | null; completion_tokens: number | null };
+    expect(row.prompt_tokens).toBe(45);
+    expect(row.completion_tokens).toBe(32);
   });
 
   it("危机信号：流式回复携带 care 救助卡事件", async () => {

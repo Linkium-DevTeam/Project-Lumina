@@ -25,8 +25,9 @@ import {
   sanitizeUpstreamError,
   type ApiFormat,
   type ChatMessage,
+  type StreamEvent,
 } from "./provider.js";
-import type { RouteSource } from "./types.js";
+import type { RouteSource, Usage } from "./types.js";
 
 const mockProvider = new MockProvider();
 const breakers = new Map<string, CircuitBreaker>();
@@ -72,7 +73,8 @@ export interface RouteMeta {
 
 export type RouteEvent =
   | { type: "meta"; meta: RouteMeta }
-  | { type: "delta"; text: string };
+  | { type: "delta"; text: string }
+  | { type: "usage"; usage: Usage };
 
 const mockCandidate = (): Candidate => ({
   provider: "mock",
@@ -292,7 +294,7 @@ export async function* routeAndStream(
 
     let committed = false;
     try {
-      const stream: AsyncGenerator<string> =
+      const stream: AsyncGenerator<StreamEvent> =
         c.source === "mock"
           ? mockProvider.stream(messages)
           : callChatStream({
@@ -326,9 +328,9 @@ export async function* routeAndStream(
         keyId: c.keyId,
       };
       yield { type: "meta", meta };
-      if (first.value) yield { type: "delta", text: first.value };
-      for await (const delta of stream) {
-        yield { type: "delta", text: delta };
+      yield first.value;
+      for await (const ev of stream) {
+        yield ev;
       }
 
       // 整段流正常结束才记账 / 清零失败计数

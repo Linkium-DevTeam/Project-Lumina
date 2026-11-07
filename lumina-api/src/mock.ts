@@ -1,5 +1,5 @@
 import { lexiconMood } from "./emotion.js";
-import type { ChatMessage } from "./provider.js";
+import type { ChatMessage, StreamEvent } from "./provider.js";
 import type { Usage } from "./types.js";
 
 /** 按用户消息的情绪色彩挑一条回应，让 mock 模式也"像回事"。 */
@@ -83,13 +83,16 @@ const GENTLE_REPLY =
 /** 内置演示提供商：无需真实 Key，全流程可用（含情绪标签协议与流式节奏）。 */
 export class MockProvider {
   /** 每次调用约 600–1200 字符/秒的节奏吐字，模拟真实体感。 */
-  async *stream(messages: ChatMessage[]): AsyncGenerator<string> {
+  async *stream(messages: ChatMessage[]): AsyncGenerator<StreamEvent> {
     const text = lastUserText(messages);
-    const chunks = this.pickReply(text).match(/[\s\S]{1,6}/g) ?? [];
+    const reply = this.pickReply(text);
+    const chunks = reply.match(/[\s\S]{1,6}/g) ?? [];
     for (const c of chunks) {
       await new Promise((r) => setTimeout(r, 24));
-      yield c;
+      yield { type: "delta", text: c };
     }
+    // 与真实上游一致：末尾补一条用量，让前端/记账逻辑在 mock 模式下也能验证
+    yield { type: "usage", usage: { promptTokens: text.length, completionTokens: reply.length } };
   }
 
   async call(messages: ChatMessage[]): Promise<{ text: string; usage: Usage }> {
