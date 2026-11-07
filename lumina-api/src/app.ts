@@ -120,7 +120,8 @@ export function buildApp(): Hono<Env> {
  * 客户端地址：
  * - 仅当显式信任反向代理（LUMINA_TRUST_PROXY）时才读 x-forwarded-for，且取最后一段
  *   （最后一段由最近的代理写入，无法被客户端伪造）。
- * - 否则用 TCP 对端地址，避免"XFF 随便填 = 限流形同虚设"。
+ * - Node/容器：用 TCP 对端地址，避免"XFF 随便填 = 限流形同虚设"。
+ * - Workers：没有 socket，退回 cf-connecting-ip（由 Cloudflare 边缘写入，客户端改不了）。
  */
 function clientIp(c: import("hono").Context<Env>): string {
   if (config.trustProxy) {
@@ -129,5 +130,7 @@ function clientIp(c: import("hono").Context<Env>): string {
     if (last) return last;
   }
   const env = c.env as unknown as NodeEnv | undefined;
-  return env?.incoming?.socket?.remoteAddress ?? "local";
+  const socket = env?.incoming?.socket?.remoteAddress;
+  if (socket) return socket;
+  return c.req.header("cf-connecting-ip") ?? "local";
 }

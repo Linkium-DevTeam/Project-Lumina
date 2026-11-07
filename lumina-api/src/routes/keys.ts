@@ -1,13 +1,5 @@
 import { Hono } from "hono";
-import {
-  addLog,
-  db,
-  deleteKey,
-  getKey,
-  listKeys,
-  setKeyStatus,
-  withTx,
-} from "../db.js";
+import { store } from "../store/index.js";
 import { encryptSecret } from "../crypto.js";
 import { Errors } from "../errors.js";
 import { providerDefault, providers } from "../config.js";
@@ -45,13 +37,13 @@ const SAFE_LABEL = /^[\p{L}\p{N}\s_·.\-]{0,40}$/u;
 
 keyRoutes.use("*", requireAuth());
 
-keyRoutes.get("/", (c) => {
+keyRoutes.get("/", async (c) => {
   const userId = c.get("userId");
   return c.json({
     success: true,
     code: "OK",
     message: null,
-    data: { keys: listKeys(userId).map(toKeyDto) },
+    data: { keys: (await store.listKeys(userId)).map(toKeyDto) },
   });
 });
 
@@ -111,7 +103,7 @@ keyRoutes.post("/", async (c) => {
 
   const label = typeof body.label === "string" && SAFE_LABEL.test(body.label) ? body.label : "";
 
-  const created = addKey({
+  const created = await store.insertKey({
     userId,
     provider,
     model,
@@ -123,67 +115,37 @@ keyRoutes.post("/", async (c) => {
   return c.json({ success: true, code: "OK", message: null, data: toKeyDto(created) });
 });
 
-keyRoutes.delete("/:id", (c) => {
+keyRoutes.delete("/:id", async (c) => {
   const userId = c.get("userId");
   const id = Number(c.req.param("id"));
-  const key = getKey(id);
+  const key = await store.getKey(id);
   if (!key || key.owner_id !== userId) throw Errors.notFound("Key 不存在");
   if (key.status === "pool") throw Errors.conflict("该 Key 正在互助池中，请先撤回");
-  deleteKey(id);
+  await store.deleteKey(id);
   return c.json({ success: true, code: "OK", message: null, data: null });
 });
 
-keyRoutes.post("/:id/donate", (c) => {
+keyRoutes.post("/:id/donate", async (c) => {
   const userId = c.get("userId");
   const id = Number(c.req.param("id"));
-  const key = getKey(id);
+  const key = await store.getKey(id);
   if (!key || key.owner_id !== userId) throw Errors.notFound("Key 不存在");
   if (key.status === "pool") throw Errors.conflict("该 Key 已在互助池中");
   // 自定义中转地址等于把受助者的对话交给捐赠者：只接受官方域名
   if (!isOfficialBaseUrl(key.provider, key.base_url)) {
     throw Errors.badRequest("含自定义中转地址的钥匙不能捐入互助池（受助者的对话会被转发到该地址）");
   }
-  // 改状态与系统提示日志同事务：不允许出现"进了池却没有记录"的中间态
-  withTx(() => {
-    setKeyStatus(id, "pool");
-    addLog(userId, "assistant", "（你把一把钥匙放进了互助池，谢谢你为陌生人点灯。）", {
-      source: "pool",
-    });
-  });
-  return c.json({ success: true, code: "OK", message: null, data: toKeyDto(getKey(id)!) });
+  // 改状态与系统提示日志同一原子单元：不允许出现"进了池却没有记录"的中间态
+  await store.donateKey(userId, id, "（你把一把钥匙放进了互助池，谢谢你为陌生人点灯。）");
+  return c.json({ success: true, code: "OK", message: null, data: toKeyDto((await store.getKey(id))!) });
 });
 
-keyRoutes.post("/:id/withdraw", (c) => {
+keyRoutes.post("/:id/withdraw", async (c) => {
   const userId = c.get("userId");
   const id = Number(c.req.param("id"));
-  const key = getKey(id);
+  const key = await store.getKey(id);
   if (!key || key.owner_id !== userId) throw Errors.notFound("Key 不存在");
   if (key.status !== "pool") throw Errors.conflict("该 Key 不在互助池中");
-  setKeyStatus(id, "private");
-  return c.json({ success: true, code: "OK", message: null, data: toKeyDto(getKey(id)!) });
+  await store.setKeyStatus(id, "private");
+  return c.json({ success: true, code: "OK", message: null, data: toKeyDto((await store.getKey(id))!) });
 });
-
-function addKey(k: {
-  userId: number;
-  provider: string;
-  model: string;
-  baseUrl: string | null;
-  format: string;
-  label: string;
-  ciphertext: string;
-}) {
-  const r = insertKey.run(
-    k.userId,
-    k.provider,
-    k.model,
-    k.baseUrl,
-    k.format,
-    k.label,
-    k.ciphertext,
-  );
-  return getKey(Number(r.lastInsertRowid))!;
-}
-
-const insertKey = db.prepare(
-  "INSERT INTO api_keys (owner_id, provider, model, base_url, format, label, ciphertext) VALUES (?, ?, ?, ?, ?, ?, ?)",
-);

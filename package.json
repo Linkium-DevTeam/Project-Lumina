@@ -18,7 +18,10 @@
     "build": "npm run build -w lumina-web && npm run build -w lumina-api",
     "start": "npm run start -w lumina-api",
     "test": "npm run test -w lumina-api",
-    "typecheck": "npm run typecheck -w lumina-api && npm run typecheck -w lumina-web"
+    "typecheck": "npm run typecheck -w lumina-api && npm run typecheck -w lumina-web",
+    "deploy:cf": "wrangler deploy",
+    "deploy:cf:edge": "wrangler deploy --config wrangler.d1.jsonc",
+    "dev:cf:edge": "wrangler dev --config wrangler.d1.jsonc"
   },
   "devDependencies": {
     "@cloudflare/containers": "^0.3.7",

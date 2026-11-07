@@ -1,4 +1,4 @@
-import type { UserRow } from "./db.js";
+import type { UserRow } from "./store/rows.js";
 
 export interface Env {
   Variables: {

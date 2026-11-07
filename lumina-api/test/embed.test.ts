@@ -1,7 +1,8 @@
+import "./setup.js";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { Hono } from "hono";
 import type { Env } from "../src/env.js";
-import { db } from "../src/db.js";
+import { sqliteDb as db } from "../src/store/sqlite.js";
 
 let app: Hono<Env>;
 const ADMIN = { authorization: "Bearer test-admin-token" };

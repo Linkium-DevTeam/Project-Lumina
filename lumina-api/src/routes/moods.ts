@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { db } from "../db.js";
+import { store } from "../store/index.js";
 import type { Emotion } from "../types.js";
 import type { Env } from "../env.js";
 import { requireAuth } from "./auth.js";
@@ -16,16 +16,10 @@ function parseLimit(raw: string | undefined, fallback: number, max: number): num
 }
 
 /** 最近 N 条助手消息的情绪轨迹——光球"心情条纹"的数据源。 */
-moodRoutes.get("/", (c) => {
+moodRoutes.get("/", async (c) => {
   const userId = c.get("userId");
   const limit = parseLimit(c.req.query("limit"), 24, 60);
-  const rows = db
-    .prepare(
-      "SELECT emotion, intensity, created_at FROM chat_logs " +
-        "WHERE user_id = ? AND role = 'assistant' AND emotion IS NOT NULL " +
-        "ORDER BY id DESC LIMIT ?",
-    )
-    .all(userId, limit) as Array<{ emotion: string; intensity: number; created_at: string }>;
+  const rows = await store.moodRows(userId, limit);
 
   return c.json({
     success: true,
@@ -45,28 +39,16 @@ moodRoutes.get("/", (c) => {
 });
 
 /** 对话存档（文本），供客户端会话恢复；内容明文仅限本人读取。 */
-moodRoutes.get("/logs", (c) => {
+moodRoutes.get("/logs", async (c) => {
   const userId = c.get("userId");
   const limit = parseLimit(c.req.query("limit"), 50, 200);
-  const rows = db
-    .prepare(
-      "SELECT role, content, care, prompt_tokens, completion_tokens, created_at FROM chat_logs " +
-        "WHERE user_id = ? ORDER BY id DESC LIMIT ?",
-    )
-    .all(userId, limit) as Array<{
-    role: "user" | "assistant";
-    content: string;
-    care: string | null;
-    prompt_tokens: number | null;
-    completion_tokens: number | null;
-    created_at: string;
-  }>;
+  const rows = await store.archiveRows(userId, limit);
   return c.json({
     success: true,
     code: "OK",
     message: null,
     data: {
-      logs: rows.reverse().map((r) => ({
+      logs: rows.map((r) => ({
         role: r.role,
         content: r.content,
         care: r.care ? safeParseCare(r.care) : null,

@@ -1,3 +1,4 @@
+import "./setup.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Hono } from "hono";
 import type { Env } from "../src/env.js";

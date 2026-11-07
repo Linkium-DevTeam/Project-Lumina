@@ -1,18 +1,7 @@
 import { config } from "./config.js";
 import { decryptSecret } from "./crypto.js";
-import {
-  bumpKeyFail,
-  getEmbedLive,
-  listKeys,
-  listPoolKeys,
-  markKeyUsed,
-  refundPoolQuota,
-  resetKeyFail,
-  setUserEmbedPreset,
-  today,
-  tryConsumePoolQuota,
-  type KeyRow,
-} from "./db.js";
+import { store, today } from "./store/index.js";
+import type { KeyRow } from "./store/rows.js";
 import { BizError, Errors } from "./errors.js";
 import { CircuitBreaker } from "./breaker.js";
 import { MockProvider } from "./mock.js";
@@ -88,12 +77,12 @@ const mockCandidate = (): Candidate => ({
 });
 
 /** 按协议构造候选链：自有 Key → 互助池 →（开发）mock；嵌入会话只走预设。 */
-export function buildCandidates(ctx: RouteContext): Candidate[] {
+export async function buildCandidates(ctx: RouteContext): Promise<Candidate[]> {
   const out: Candidate[] = [];
 
   // 嵌入会话：唯一候选 = 预设的模型配置（Key 在服务端解密，永不下发）
   if (ctx.embedPresetId) {
-    const e = getEmbedLive(ctx.embedPresetId);
+    const e = await store.getEmbedLive(ctx.embedPresetId);
     if (e) {
       const isMock = e.provider === "mock";
       try {
@@ -114,10 +103,10 @@ export function buildCandidates(ctx: RouteContext): Candidate[] {
       return out;
     }
     // 预设已过期/被删除：自动解绑并回退到正常路由，而不是让用户 503
-    setUserEmbedPreset(ctx.userId, null);
+    await store.setUserEmbedPreset(ctx.userId, null);
   }
 
-  for (const k of listKeys(ctx.userId)) {
+  for (const k of await store.listKeys(ctx.userId)) {
     if (k.status !== "private") continue;
     if (k.fail_count >= 10) continue;
     if (ctx.preferredProvider && k.provider !== ctx.preferredProvider) continue;
@@ -125,7 +114,7 @@ export function buildCandidates(ctx: RouteContext): Candidate[] {
   }
 
   if (ctx.aidMode) {
-    const pool = listPoolKeys(ctx.preferredProvider ?? undefined).filter(
+    const pool = (await store.listPoolKeys(ctx.preferredProvider ?? undefined)).filter(
       (k) => k.owner_id !== ctx.userId && k.fail_count < 10,
     );
     for (const k of pool) out.push(toCandidate(k, "pool"));
@@ -156,7 +145,11 @@ function toCandidate(k: KeyRow, source: "own" | "pool"): Candidate {
 }
 
 /** 尝试前的本地准备：解密 + 池配额占位。失败返回 null（跳过该候选）。 */
-function prepare(c: Candidate, ctx: RouteContext, failures: string[]): { apiKey: string; day: string } | null {
+async function prepare(
+  c: Candidate,
+  ctx: RouteContext,
+  failures: string[],
+): Promise<{ apiKey: string; day: string } | null> {
   let apiKey = "";
   if (c.ciphertext) {
     try {
@@ -168,30 +161,30 @@ function prepare(c: Candidate, ctx: RouteContext, failures: string[]): { apiKey:
     }
   }
   const day = today();
-  if (c.source === "pool" && !tryConsumePoolQuota(ctx.userId, day, config.poolDailyLimit)) {
+  if (c.source === "pool" && !(await store.tryConsumePoolQuota(ctx.userId, day, config.poolDailyLimit))) {
     failures.push(`${c.provider}:互助配额已用完`);
     return null;
   }
   if (c.source !== "mock" && !c.baseUrl) {
     failures.push(`${c.provider}:上游地址非法`);
-    if (c.source === "pool") refundPoolQuota(ctx.userId, day);
+    if (c.source === "pool") await store.refundPoolQuota(ctx.userId, day);
     return null;
   }
   return { apiKey, day };
 }
 
 /** 记一次失败：熔断 + 池配额退回 + Key 级错误累计。 */
-function noteFailure(
+async function noteFailure(
   c: Candidate,
   ctx: RouteContext,
   day: string,
   e: unknown,
   failures: string[],
-): void {
+): Promise<void> {
   breakerFor(c.breakerKey).onFailure();
-  if (c.source === "pool") refundPoolQuota(ctx.userId, day);
+  if (c.source === "pool") await store.refundPoolQuota(ctx.userId, day);
   if (e instanceof BizError) {
-    if (e.authFailure && c.keyId !== null) bumpKeyFail(c.keyId);
+    if (e.authFailure && c.keyId !== null) await store.bumpKeyFail(c.keyId);
     console.warn(`[lumina] 候选 ${c.provider}/${c.model} 失败：${sanitizeUpstreamError(e.message)}`);
     failures.push(`${c.provider}:${e.category ?? "ERROR"}`);
     return;
@@ -216,7 +209,7 @@ export async function routeAndCall(
   messages: ChatMessage[],
   signal?: AbortSignal,
 ): Promise<RouteResult> {
-  const candidates = buildCandidates(ctx);
+  const candidates = await buildCandidates(ctx);
   if (candidates.length === 0) throw Errors.providerUnavailable();
 
   const failures: string[] = [];
@@ -226,7 +219,7 @@ export async function routeAndCall(
       failures.push(`${c.provider}:熔断中`);
       continue;
     }
-    const ready = prepare(c, ctx, failures);
+    const ready = await prepare(c, ctx, failures);
     if (!ready) continue;
 
     try {
@@ -249,7 +242,7 @@ export async function routeAndCall(
         usage = r.usage;
       }
       breaker.onSuccess();
-      accountSuccess(c);
+      await accountSuccess(c);
       return {
         text,
         meta: { provider: c.provider, model: c.model, source: c.source, keyId: c.keyId },
@@ -258,10 +251,10 @@ export async function routeAndCall(
     } catch (e) {
       // 客户端断开：不计成败、不降级、不重试，直接把控制权交回上层
       if (isClientAbort(e)) {
-        if (c.source === "pool") refundPoolQuota(ctx.userId, ready.day);
+        if (c.source === "pool") await store.refundPoolQuota(ctx.userId, ready.day);
         throw e;
       }
-      noteFailure(c, ctx, ready.day, e, failures);
+      await noteFailure(c, ctx, ready.day, e, failures);
     }
   }
   throw Errors.providerUnavailable(`所有候选提供商均失败（${failures.join("；")}）`);
@@ -279,7 +272,7 @@ export async function* routeAndStream(
   messages: ChatMessage[],
   signal?: AbortSignal,
 ): AsyncGenerator<RouteEvent> {
-  const candidates = buildCandidates(ctx);
+  const candidates = await buildCandidates(ctx);
   if (candidates.length === 0) throw Errors.providerUnavailable();
 
   const failures: string[] = [];
@@ -289,7 +282,7 @@ export async function* routeAndStream(
       failures.push(`${c.provider}:熔断中`);
       continue;
     }
-    const ready = prepare(c, ctx, failures);
+    const ready = await prepare(c, ctx, failures);
     if (!ready) continue;
 
     let committed = false;
@@ -309,7 +302,7 @@ export async function* routeAndStream(
       const first = await stream.next();
       if (first.done) {
         // 首个 chunk 之前就结束：视为失败，仍可降级
-        noteFailure(
+        await noteFailure(
           c,
           ctx,
           ready.day,
@@ -335,14 +328,14 @@ export async function* routeAndStream(
 
       // 整段流正常结束才记账 / 清零失败计数
       breaker.onSuccess();
-      accountSuccess(c);
+      await accountSuccess(c);
       return;
     } catch (e) {
       if (isClientAbort(e)) {
-        if (c.source === "pool") refundPoolQuota(ctx.userId, ready.day);
+        if (c.source === "pool") await store.refundPoolQuota(ctx.userId, ready.day);
         throw e;
       }
-      noteFailure(c, ctx, ready.day, e, failures);
+      await noteFailure(c, ctx, ready.day, e, failures);
       if (committed) throw e;
     }
   }
@@ -350,8 +343,8 @@ export async function* routeAndStream(
 }
 
 /** 成功调用一把 Key 后记账：池配额已占位，这里只更新轮转时间并清零失败计数。 */
-function accountSuccess(c: Candidate): void {
+async function accountSuccess(c: Candidate): Promise<void> {
   if (c.keyId === null) return;
-  markKeyUsed(c.keyId);
-  resetKeyFail(c.keyId);
+  await store.markKeyUsed(c.keyId);
+  await store.resetKeyFail(c.keyId);
 }

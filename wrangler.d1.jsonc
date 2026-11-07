@@ -1,0 +1,33 @@
+{
+  // 纯 Workers + D1：不启容器，路由直接跑在边缘，存储用 D1。
+  //
+  // 首次部署：
+  //   npx wrangler d1 create lumina                 # 把返回的 database_id 填到下面
+  //   npx wrangler secret put LUMINA_MASTER_KEY --config wrangler.d1.jsonc
+  //   npm run build -w lumina-web                   # 产出 lumina-web/dist 供 assets 使用
+  //   npx wrangler deploy --config wrangler.d1.jsonc
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "project-lumina-edge",
+  "main": "cf-worker/d1.ts",
+  "compatibility_date": "2025-11-01",
+  // config.ts 读 process.env、crypto.ts 用 node:crypto —— 都靠 nodejs_compat 提供
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+
+  // 前端静态资源由平台直接返回；只有 /api/* 进 Worker
+  "assets": {
+    "directory": "./lumina-web/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "lumina",
+      // 执行 `wrangler d1 create lumina` 后替换成真实 id
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ]
+}

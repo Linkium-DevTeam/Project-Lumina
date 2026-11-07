@@ -1,13 +1,27 @@
+// 必须是第一个 import：.env 要在 config.ts 求值前注入 process.env
+import "./node/dotenv.js";
 import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { readFileSync, existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { assertMasterKey, config } from "./config.js";
+import { config, masterKeyProblem } from "./config.js";
 import { buildApp } from "./app.js";
-import { closeDb } from "./db.js";
+import { createSqliteStore } from "./store/sqlite.js";
+import { currentStore, useStore } from "./store/index.js";
 
-assertMasterKey();
+/**
+ * Node 宿主入口：本地 / Docker / Cloudflare Containers 共用。
+ * 存储用 node:sqlite（进程内嵌、单文件、无外部依赖）。
+ */
+const problem = masterKeyProblem();
+if (problem) {
+  console.error(`[lumina] ${problem}`);
+  process.exit(1);
+}
+
+// 建表 + 迁移。之后才开始接请求，避免冷启动第一条请求打到半成品库上。
+await useStore(createSqliteStore());
 
 const app = buildApp();
 
@@ -65,12 +79,10 @@ const server = serve(
 function shutdown(): void {
   console.log("\n[lumina] 吹灭蜡烛，晚安。");
   server.close(() => {
-    closeDb();
-    process.exit(0);
+    void currentStore().close().finally(() => process.exit(0));
   });
   setTimeout(() => {
-    closeDb();
-    process.exit(0);
+    void currentStore().close().finally(() => process.exit(0));
   }, 2000).unref();
 }
 

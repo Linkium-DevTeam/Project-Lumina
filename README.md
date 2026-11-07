@@ -51,6 +51,49 @@ npx @linkium-devteam/lumina-api
 
 > `LUMINA_MOCK=true` 是内置演示提供商：不配任何真实 Key 即可体验完整流程（注册 → 对话 → 情绪光球 → 互助池）。
 
+## 部署形态：一份代码，三种宿主
+
+既要本地自持、又要上 Cloudflare —— 做法是**只把"宿主差异"抽出来**，业务代码一行不分叉：
+
+| 形态 | 入口 | 存储 | 适用 |
+|---|---|---|---|
+| 本地 / VPS | `npm start`、`docker compose up` | `node:sqlite`（单文件 + WAL） | 数据完全自持，零外部依赖 |
+| Cloudflare Containers | `npm run deploy:cf` | `node:sqlite`（容器本地盘） | 想用 Cloudflare 托管，但仍跑同一份镜像 |
+| Cloudflare Workers + D1 | `npm run deploy:cf:edge` | D1 | 无容器、边缘直连；多副本也不会 split-brain |
+
+```
+lumina-api/src/
+├─ app.ts router.ts routes/     # 与运行时无关：Hono 路由、编排、SSE
+├─ crypto.ts config.ts          # 只依赖 node:crypto / 环境变量
+└─ store/
+   ├─ port.ts                   # 存储端口（全异步、不暴露 prepare/事务回调）
+   ├─ sqlite.ts                 # node:sqlite 实现（本地/Docker/Containers）
+   ├─ d1.ts                     # D1 实现（Workers）
+   └─ schema.ts                 # 两边共用的 DDL
+cf-worker/
+├─ container.ts                 # Worker 网关 → 容器
+└─ d1.ts                        # Worker 直连 D1（+ assets 托管前端）
+```
+
+**为什么存储端口是全异步的**：D1 只有异步 API。SQLite 侧用 `async` 包住同步调用，多出的只是一次微任务，换来同一套路由代码两边都能跑。
+
+**为什么不暴露 `BEGIN … COMMIT`**：D1 没有交互式事务，而单连接的 SQLite 一旦把事务跨 `await` 打开，别的请求会被卷进同一个事务。所以需要原子性的地方收敛成领域方法——`commitTurn()`（补用户消息 + 删旧回复 + 写新回复）、`donateKey()`（改状态 + 记日志）——SQLite 用事务、D1 用 `batch()` 各自实现。
+
+**唯一的行为差异**：Workers 下熔断器与限流器是"每 isolate"内存态，跨副本不共享（D1 版把配额落在库里，仍然全局准确）；SQLite 形态则天然单进程共享。
+
+### Cloudflare Workers + D1（无容器）
+
+```bash
+npx wrangler d1 create lumina          # 把返回的 database_id 填进 wrangler.d1.jsonc
+npx wrangler secret put LUMINA_MASTER_KEY --config wrangler.d1.jsonc
+npm run build -w lumina-web            # 前端产物给 assets 绑定
+npm run deploy:cf:edge
+```
+
+建表在首个请求时自动完成（`CREATE TABLE IF NOT EXISTS` 的 batch，每个 isolate 一次）。前端静态文件由平台的 assets 绑定直接返回，只有 `/api/*` 进 Worker。
+
+> ⚠️ **Containers 形态的磁盘是实例本地盘**：容器休眠或被重建后数据不保留。要在 Cloudflare 上长期存数据，请用 Workers + D1 形态；Containers 更适合"随时可重建"的演示或临时部署。本机/Docker 的命名卷不受此影响。
+
 ## 嵌入到任何网站
 
 Lumina 可以作为聊天组件嵌入任意网页——访客零注册，两种形态任选：
@@ -93,17 +136,18 @@ curl -X POST https://你的-lumina/api/v1/embeds \
 
 ## 发布（CI/CD）
 
-- **push / PR** → CI：类型检查 + 87 测试 + 构建 + 服务启动冒烟
+- **push / PR** → CI：类型检查 + 93 测试 + 构建 + 服务启动冒烟
 - **打 `v*` 标签** → Release：同时发布 Docker 镜像到 GHCR 与 npm 包到 GitHub Packages（版本号随标签）
 
 ## 仓库结构
 
 ```
-lumina-api/    # 服务端：AI 编排 + 互助池协议 + 密钥加密（Hono + SQLite）
+lumina-api/    # 服务端：AI 编排 + 互助池协议 + 密钥加密（Hono + SQLite / D1）
   └─ src/
      ├─ provider.ts      # OpenAI 兼容调用（流式/非流式）
      ├─ router.ts        # 故障转移路由：自有→互助池
-     ├─ pool.ts / keys   # 互助池捐赠、撤回、每日配额
+     ├─ store/           # 存储端口：node:sqlite 与 D1 两套实现，共用一份 DDL
+     ├─ routes/          # 鉴权、钥匙、互助池、对话、心情、语音、嵌入
      ├─ crypto.ts        # AES-256-GCM 密钥加密 + token 签发
      ├─ emotion.ts       # 情绪标签解析 + 词典兜底
      ├─ persona.ts       # 陪伴者人设与危机应对守则

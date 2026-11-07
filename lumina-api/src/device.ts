@@ -1,11 +1,7 @@
-import {
-  createUser,
-  getUserByDevice,
-  setUserDeviceSecret,
-  type UserRow,
-} from "./db.js";
 import { hashDeviceSecret, newDeviceSecret, safeEqual } from "./crypto.js";
 import { Errors } from "./errors.js";
+import { store } from "./store/index.js";
+import type { UserRow } from "./store/rows.js";
 
 /** 设备密钥最短长度：足够抵抗枚举，又不至于让客户端难存。 */
 export const MIN_DEVICE_SECRET_LENGTH = 16;
@@ -26,17 +22,17 @@ export interface DeviceResolution {
  * - 升级前的旧行（device_secret 为 NULL）：首次带合法密钥时绑定，之后同样强校验——
  *   这是迁移兼容，不绑定会让老用户永久失去身份。
  */
-export function resolveDeviceUser(opts: {
+export async function resolveDeviceUser(opts: {
   deviceId: string;
   nickname: string;
   embedPresetId: string | null;
   providedSecret?: string;
-}): DeviceResolution {
-  const existing = getUserByDevice(opts.deviceId);
+}): Promise<DeviceResolution> {
+  const existing = await store.getUserByDevice(opts.deviceId);
 
   if (!existing) {
     const secret = opts.providedSecret ?? newDeviceSecret();
-    const user = createUser(
+    const user = await store.createUser(
       opts.deviceId,
       opts.nickname,
       opts.embedPresetId,
@@ -53,7 +49,7 @@ export function resolveDeviceUser(opts: {
     return { user: existing, created: false };
   }
 
-  setUserDeviceSecret(existing.id, hash);
+  await store.setUserDeviceSecret(existing.id, hash);
   return { user: { ...existing, device_secret: hash }, created: false };
 }
 

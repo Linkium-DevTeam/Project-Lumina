@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { getUser, setAidMode, setUserEmbedPreset } from "../db.js";
+import { store } from "../store/index.js";
 import { issueToken, newDeviceId, verifyToken } from "../crypto.js";
 import { parseDeviceSecret, resolveDeviceUser } from "../device.js";
 import { Errors } from "../errors.js";
@@ -27,7 +27,7 @@ authRoutes.post("/register", async (c) => {
   if (deviceId.length > 128) throw Errors.badRequest("deviceId 过长");
 
   const providedSecret = parseDeviceSecret(body.deviceSecret);
-  const { user, deviceSecret } = resolveDeviceUser({
+  const { user, deviceSecret } = await resolveDeviceUser({
     deviceId,
     nickname,
     // 普通注册不绑定嵌入预设；既有用户的绑定不受影响
@@ -65,14 +65,14 @@ authRoutes.post("/aid-mode", requireAuth(), async (c) => {
   const userId = c.get("userId");
   const body = await c.req.json().catch(() => ({}));
   if (typeof body.enabled !== "boolean") throw Errors.badRequest("enabled 必须为布尔值");
-  setAidMode(userId, body.enabled);
+  await store.setAidMode(userId, body.enabled);
   return c.json({ success: true, code: "OK", message: null, data: { enabled: body.enabled } });
 });
 
 /** 解除嵌入预设绑定，回到普通路由（自有 Key / 互助池）。 */
-authRoutes.post("/leave-embed", requireAuth(), (c) => {
+authRoutes.post("/leave-embed", requireAuth(), async (c) => {
   const user = c.get("user");
-  setUserEmbedPreset(user.id, null);
+  await store.setUserEmbedPreset(user.id, null);
   return c.json({ success: true, code: "OK", message: null, data: { ok: true } });
 });
 
@@ -83,7 +83,7 @@ export function requireAuth(): (c: import("hono").Context<Env>, next: () => Prom
     const token = header.startsWith("Bearer ") ? header.slice(7) : "";
     const userId = token ? verifyToken(token) : null;
     if (userId === null) throw Errors.unauthorized();
-    const user = getUser(userId);
+    const user = await store.getUser(userId);
     if (!user) throw Errors.unauthorized();
     c.set("userId", userId);
     c.set("user", user);

@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
-import { addLog, db, withTx, type ChatLogRow } from "../db.js";
+import { store } from "../store/index.js";
+import type { ChatLogRow, LogExtra } from "../store/rows.js";
 import { Errors } from "../errors.js";
 import { RateLimiter } from "../ratelimit.js";
 import { buildSystemPrompt } from "../persona.js";
@@ -85,21 +86,13 @@ function parseBody(raw: unknown): ChatBody {
   return { message, history, provider, mode };
 }
 
-function buildMessages(
+async function buildMessages(
   userId: number,
   nickname: string,
   history: ChatBody["history"],
   message: string,
-): ChatMessage[] {
-  const recentMoods = (
-    db
-      .prepare(
-        "SELECT emotion FROM chat_logs WHERE user_id = ? AND role = 'assistant' AND emotion IS NOT NULL ORDER BY id DESC LIMIT 3",
-      )
-      .all(userId) as Array<{ emotion: string }>
-  )
-    .map((r) => r.emotion)
-    .filter(isEmotion);
+): Promise<ChatMessage[]> {
+  const recentMoods = (await store.recentMoods(userId, 3)).filter(isEmotion);
 
   const messages: ChatMessage[] = [
     {
@@ -115,16 +108,6 @@ function buildMessages(
   return messages;
 }
 
-/** 从落库记录里取某条之前的上下文（比客户端上传的 history 可信）。 */
-function historyFromDb(userId: number, beforeId: number): ChatBody["history"] {
-  const rows = db
-    .prepare(
-      "SELECT role, content FROM chat_logs WHERE user_id = ? AND id < ? ORDER BY id DESC LIMIT ?",
-    )
-    .all(userId, beforeId, MAX_HISTORY) as ChatBody["history"];
-  return rows.reverse();
-}
-
 interface PreparedTurn {
   messages: ChatMessage[];
   /** 本轮的用户消息是否已经存在于库里（regenerate / edit 时不重复写） */
@@ -138,45 +121,37 @@ interface PreparedTurn {
  * 组装本轮上下文。append 用客户端 history；regenerate / edit 以服务端记录为准，
  * 并把被替代的旧回复记为待删，避免同一问留下两条答案。
  */
-function prepareTurn(userId: number, nickname: string, body: ChatBody): PreparedTurn {
+async function prepareTurn(userId: number, nickname: string, body: ChatBody): Promise<PreparedTurn> {
   if (body.mode === "append") {
     return {
-      messages: buildMessages(userId, nickname, body.history, body.message),
+      messages: await buildMessages(userId, nickname, body.history, body.message),
       userLogId: null,
       staleIds: [],
       content: body.message,
     };
   }
 
-  const lastUser = db
-    .prepare(
-      "SELECT id, content FROM chat_logs WHERE user_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1",
-    )
-    .get(userId) as { id: number; content: string } | undefined;
+  const lastUser = await store.lastUserLog(userId);
   if (!lastUser) throw Errors.badRequest("还没有可以重新生成的对话");
 
   const content = body.mode === "edit" ? body.message : lastUser.content;
-  const staleIds = (
-    db
-      .prepare("SELECT id FROM chat_logs WHERE user_id = ? AND id > ?")
-      .all(userId, lastUser.id) as Array<{ id: number }>
-  ).map((r) => r.id);
+  const staleIds = await store.logIdsAfter(userId, lastUser.id);
 
   if (body.mode === "edit") {
-    db.prepare("UPDATE chat_logs SET content = ? WHERE id = ?").run(content, lastUser.id);
+    await store.updateLogContent(lastUser.id, content);
   }
 
   return {
     // 历史必须在删除旧回复之前取：它描述的是"这条提问之前"的上下文
-    messages: buildMessages(userId, nickname, historyFromDb(userId, lastUser.id), content),
+    messages: await buildMessages(userId, nickname, await store.historyBefore(userId, lastUser.id, MAX_HISTORY), content),
     userLogId: lastUser.id,
     staleIds,
     content,
   };
 }
 
-/** 生成成功后落库：清掉被替代的旧回复，再写入新回复（同一事务，不会只成一半）。 */
-function commitAssistantLog(
+/** 生成成功后落库：清掉被替代的旧回复，再写入新回复（同一原子单元，不会只成一半）。 */
+async function commitAssistantLog(
   userId: number,
   turn: PreparedTurn,
   text: string,
@@ -184,21 +159,17 @@ function commitAssistantLog(
   mood: { emotion: string; intensity: number },
   care: unknown,
   usage: Usage | null,
-): ChatLogRow {
-  return withTx(() => {
-    if (turn.userLogId === null) addLog(userId, "user", turn.content);
-    const del = db.prepare("DELETE FROM chat_logs WHERE id = ? AND user_id = ?");
-    for (const id of turn.staleIds) del.run(id, userId);
-    return addLog(userId, "assistant", text, {
-      provider: meta.provider,
-      source: meta.source,
-      emotion: mood.emotion,
-      intensity: mood.intensity,
-      care: care ? JSON.stringify(care) : null,
-      promptTokens: usage?.promptTokens ?? null,
-      completionTokens: usage?.completionTokens ?? null,
-    });
-  });
+): Promise<ChatLogRow> {
+  const extra: LogExtra = {
+    provider: meta.provider,
+    source: meta.source,
+    emotion: mood.emotion,
+    intensity: mood.intensity,
+    care: care ? JSON.stringify(care) : null,
+    promptTokens: usage?.promptTokens ?? null,
+    completionTokens: usage?.completionTokens ?? null,
+  };
+  return store.commitTurn(userId, turn, text, extra);
 }
 
 function routeContext(c: import("hono").Context<Env>, body: ChatBody) {
@@ -214,14 +185,14 @@ function routeContext(c: import("hono").Context<Env>, body: ChatBody) {
 chatRoutes.use("*", requireAuth());
 
 /** 清空当前用户的对话存档（"新的开始"）。心情轨迹随之清空，身份与钥匙不受影响。 */
-chatRoutes.delete("/history", (c) => {
+chatRoutes.delete("/history", async (c) => {
   const user = c.get("user");
-  const info = db.prepare("DELETE FROM chat_logs WHERE user_id = ?").run(user.id);
+  const cleared = await store.clearLogs(user.id);
   return c.json({
     success: true,
     code: "OK",
     message: null,
-    data: { cleared: Number(info.changes ?? 0) },
+    data: { cleared },
   });
 });
 
@@ -230,12 +201,12 @@ chatRoutes.post("/", async (c) => {
   const user = c.get("user");
   chatLimiter.take(`chat:${user.id}`);
   const body = parseBody(await c.req.json().catch(() => null));
-  const turn = prepareTurn(user.id, user.nickname, body);
+  const turn = await prepareTurn(user.id, user.nickname, body);
 
   const result = await routeAndCall(routeContext(c, body), turn.messages, c.req.raw.signal);
   const { text, mood, care } = parseReply(result.text);
 
-  commitAssistantLog(user.id, turn, text, result.meta, mood, care, result.usage);
+  await commitAssistantLog(user.id, turn, text, result.meta, mood, care, result.usage);
 
   return c.json({
     success: true,
@@ -258,11 +229,13 @@ chatRoutes.post("/stream", async (c) => {
   const user = c.get("user");
   chatLimiter.take(`chat:${user.id}`);
   const body = parseBody(await c.req.json().catch(() => null));
-  const turn = prepareTurn(user.id, user.nickname, body);
+  const turn = await prepareTurn(user.id, user.nickname, body);
   const ctx = routeContext(c, body);
 
   // 先落用户消息（断流也不会丢掉用户说过的话）；记下 id 避免收尾时重复写入
-  if (turn.userLogId === null) turn.userLogId = addLog(user.id, "user", turn.content).id;
+  if (turn.userLogId === null) {
+    turn.userLogId = (await store.addLog(user.id, "user", turn.content)).id;
+  }
 
   return streamSSE(c, async (sse) => {
     let meta: RouteMeta | null = null;
@@ -303,7 +276,7 @@ chatRoutes.post("/stream", async (c) => {
         await sse.writeSSE({ event: "care", data: JSON.stringify(care) });
       }
 
-      const log = commitAssistantLog(
+      const log = await commitAssistantLog(
         user.id,
         turn,
         text,

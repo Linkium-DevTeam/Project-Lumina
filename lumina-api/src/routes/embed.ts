@@ -1,16 +1,7 @@
 import { Hono } from "hono";
 import { createHash, randomBytes } from "node:crypto";
 import { config, providerDefault } from "../config.js";
-import {
-  countLiveEmbeds,
-  createEmbed,
-  deleteEmbed,
-  getEmbed,
-  getEmbedLive,
-  listEmbeds,
-  purgeExpiredEmbeds,
-  setUserEmbedPreset,
-} from "../db.js";
+import { store } from "../store/index.js";
 import { encryptSecret, issueToken, newDeviceId, safeEqual } from "../crypto.js";
 import { parseDeviceSecret, resolveDeviceUser } from "../device.js";
 import { BizError, Errors } from "../errors.js";
@@ -37,10 +28,21 @@ function isAdmin(c: import("hono").Context<Env>): boolean {
 
 const hashToken = (t: string) => createHash("sha256").update(t).digest("hex");
 
-// 定期物理清理过期临时预设（模块加载即清一次，之后每小时）
-purgeExpiredEmbeds();
-const purgeTimer = setInterval(purgeExpiredEmbeds, 3_600_000);
-purgeTimer.unref?.();
+/**
+ * 过期临时预设的物理清理：每小时最多一次，由访问触发。
+ * 不用 setInterval —— Workers 没有常驻定时器，惰性清理才能两边通用。
+ */
+let lastPurge = 0;
+async function maybePurge(): Promise<void> {
+  const now = Date.now();
+  if (now - lastPurge < 3_600_000) return;
+  lastPurge = now;
+  try {
+    await store.purgeExpiredEmbeds();
+  } catch {
+    // 清理是尽力而为，失败不该影响请求
+  }
+}
 
 function publicView(e: {
   id: string;
@@ -110,7 +112,7 @@ embedRoutes.post("/", async (c) => {
   const input = validatePreset(body);
 
   const id = `emb_${randomBytes(6).toString("base64url")}`;
-  const created = createEmbed({
+  const created = await store.createEmbed({
     id,
     label: input.label,
     provider: input.provider,
@@ -131,13 +133,13 @@ embedRoutes.get("/", async (c) => {
     success: true,
     code: "OK",
     message: null,
-    data: { embeds: listEmbeds().map(publicView) },
+    data: { embeds: (await store.listEmbeds()).map(publicView) },
   });
 });
 
 embedRoutes.delete("/:id", async (c) => {
   const id = c.req.param("id") ?? "";
-  const embed = getEmbed(id);
+  const embed = await store.getEmbed(id);
   if (!embed) throw Errors.notFound("预设不存在");
 
   if (!isAdmin(c)) {
@@ -147,7 +149,7 @@ embedRoutes.delete("/:id", async (c) => {
       throw Errors.unauthorized("需要 LUMINA_ADMIN_TOKEN 或创建时返回的 manageToken");
     }
   }
-  deleteEmbed(id);
+  await store.deleteEmbed(id);
   return c.json({ success: true, code: "OK", message: null, data: null });
 });
 
@@ -157,7 +159,8 @@ embedRoutes.post("/temp", async (c) => {
   if (config.embedTempTtlHours <= 0) {
     throw new BizError("FORBIDDEN", "本服务器未开放匿名临时嵌入", 403);
   }
-  const live = countLiveEmbeds();
+  await maybePurge();
+  const live = await store.countLiveEmbeds();
   if (live >= config.embedTempLimit) {
     throw new BizError("RATE_LIMITED", "临时嵌入预设已达上限，稍后再试", 429);
   }
@@ -174,7 +177,7 @@ embedRoutes.post("/temp", async (c) => {
   const manageToken = randomBytes(18).toString("base64url");
   const expiresAt = new Date(Date.now() + config.embedTempTtlHours * 3_600_000).toISOString();
 
-  createEmbed({
+  await store.createEmbed({
     id,
     label: input.label,
     provider: input.provider,
@@ -204,14 +207,15 @@ embedRoutes.post("/temp", async (c) => {
 
 // ── 公开接口 ──
 
-embedRoutes.get("/:id/config", (c) => {
-  const e = getEmbedLive(c.req.param("id") ?? "");
+embedRoutes.get("/:id/config", async (c) => {
+  await maybePurge();
+  const e = await store.getEmbedLive(c.req.param("id") ?? "");
   if (!e) throw Errors.notFound("嵌入配置不存在或已过期");
   return c.json({ success: true, code: "OK", message: null, data: publicView(e) });
 });
 
 embedRoutes.post("/:id/session", async (c) => {
-  const e = getEmbedLive(c.req.param("id") ?? "");
+  const e = await store.getEmbedLive(c.req.param("id") ?? "");
   if (!e) throw Errors.notFound("嵌入配置不存在或已过期");
 
   const body = ((await c.req.json().catch(() => ({}))) ?? {}) as {
@@ -224,7 +228,7 @@ embedRoutes.post("/:id/session", async (c) => {
       : newDeviceId();
   const providedSecret = parseDeviceSecret(body.deviceSecret);
 
-  const { user, deviceSecret, created } = resolveDeviceUser({
+  const { user, deviceSecret, created } = await resolveDeviceUser({
     deviceId,
     nickname: e.label || "朋友",
     embedPresetId: e.id,
@@ -233,7 +237,7 @@ embedRoutes.post("/:id/session", async (c) => {
 
   // 本人凭证确认过的老访客：允许把绑定切到当前预设
   if (!created && user.embed_preset_id !== e.id) {
-    setUserEmbedPreset(user.id, e.id);
+    await store.setUserEmbedPreset(user.id, e.id);
   }
 
   return c.json({

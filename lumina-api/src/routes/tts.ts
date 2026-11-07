@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { providerDefault } from "../config.js";
 import { decryptSecret } from "../crypto.js";
-import { listKeys, markKeyUsed } from "../db.js";
+import { store } from "../store/index.js";
 import { Errors } from "../errors.js";
 import { RateLimiter } from "../ratelimit.js";
 import { resolveBaseUrl, sanitizeUpstreamError } from "../provider.js";
@@ -42,7 +42,7 @@ ttsRoutes.post("/", requireAuth(), async (c) => {
     throw Errors.badRequest("provider 非法");
   }
 
-  const candidates = listKeys(user.id)
+  const candidates = (await store.listKeys(user.id))
     .filter((k) => k.status === "private" && k.fail_count < 10)
     .filter((k) => !body.provider || k.provider === body.provider)
     .map((k) => {
@@ -86,7 +86,7 @@ ttsRoutes.post("/", requireAuth(), async (c) => {
         failures.push(sanitizeUpstreamError(await res.text().catch(() => `HTTP ${res.status}`)));
         continue;
       }
-      markKeyUsed(cand.keyId);
+      await store.markKeyUsed(cand.keyId);
       return new Response(res.body, {
         status: 200,
         headers: {

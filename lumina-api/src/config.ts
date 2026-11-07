@@ -1,20 +1,16 @@
-import { readFileSync, existsSync, mkdirSync } from "node:fs";
-import { resolve, dirname } from "node:path";
+/**
+ * 配置只读环境变量，不碰文件系统。
+ *
+ * 这是"本地 + Cloudflare 双运行时"的第一条纪律：模块里出现 node:fs 的那一刻，
+ * 它就不能被 Workers 打包了。加载 .env、创建数据目录这类事属于宿主入口
+ * （src/node/*.ts），不属于配置本身。
+ */
 
-/** 尽早加载 .env（不引入 dotenv 依赖：手写 20 行足够）。 */
-function loadDotEnv(): void {
-  const p = resolve(process.cwd(), ".env");
-  if (!existsSync(p)) return;
-  for (const line of readFileSync(p, "utf8").split(/\r?\n/)) {
-    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
-    if (!m || line.trim().startsWith("#")) continue;
-    const key = m[1]!;
-    if (!(key in process.env)) {
-      process.env[key] = m[2]!.replace(/^["']|["']$/g, "");
-    }
-  }
+/** Workers 下 process 由 nodejs_compat 提供；缺失时退化为空环境，不抛错。 */
+function readEnv(key: string): string | undefined {
+  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+  return env?.[key];
 }
-loadDotEnv();
 
 export interface ProviderDefault {
   baseUrl: string;
@@ -76,7 +72,7 @@ const BUILTIN_PROVIDERS: Record<string, ProviderDefault> = {
 };
 
 function loadProviderOverrides(): Record<string, Partial<ProviderDefault>> {
-  const raw = process.env.LUMINA_PROVIDERS;
+  const raw = readEnv("LUMINA_PROVIDERS");
   if (!raw) return {};
   try {
     const parsed = JSON.parse(raw) as Record<string, Partial<ProviderDefault>>;
@@ -101,30 +97,25 @@ export function providerDefault(id: string): ProviderDefault | undefined {
 }
 
 export const config = {
-  port: Number(process.env.PORT ?? 8787),
+  port: Number(readEnv("PORT") ?? 8787),
   /** 监听地址：默认只绑环回，暴露到公网需显式设置 HOST 并自备反向代理/TLS */
-  host: process.env.HOST ?? "127.0.0.1",
+  host: readEnv("HOST") ?? "127.0.0.1",
   /** 反向代理后置时打开：仅此时才信任 x-forwarded-for，否则用 socket 对端地址 */
-  trustProxy: /^(1|true|yes)$/i.test(process.env.LUMINA_TRUST_PROXY ?? ""),
-  masterKey: process.env.LUMINA_MASTER_KEY ?? "",
-  dbPath: process.env.LUMINA_DB_PATH ?? "./data/lumina.db",
-  mock: /^(1|true|yes)$/i.test(process.env.LUMINA_MOCK ?? ""),
-  corsOrigin: process.env.LUMINA_CORS_ORIGIN || undefined,
-  poolDailyLimit: Number(process.env.LUMINA_POOL_DAILY_LIMIT ?? 60),
+  trustProxy: /^(1|true|yes)$/i.test(readEnv("LUMINA_TRUST_PROXY") ?? ""),
+  masterKey: readEnv("LUMINA_MASTER_KEY") ?? "",
+  dbPath: readEnv("LUMINA_DB_PATH") ?? "./data/lumina.db",
+  mock: /^(1|true|yes)$/i.test(readEnv("LUMINA_MOCK") ?? ""),
+  corsOrigin: readEnv("LUMINA_CORS_ORIGIN") || undefined,
+  poolDailyLimit: Number(readEnv("LUMINA_POOL_DAILY_LIMIT") ?? 60),
   /** 嵌入预设管理令牌：设置后开放 POST/GET/DELETE /api/v1/embeds 管理接口 */
-  adminToken: process.env.LUMINA_ADMIN_TOKEN || "",
+  adminToken: readEnv("LUMINA_ADMIN_TOKEN") || "",
   /** 匿名临时预设：无需任何令牌即可创建，TTL 小时数（0 = 关闭匿名创建） */
-  embedTempTtlHours: Number(process.env.LUMINA_EMBED_TEMP_TTL_HOURS ?? 24),
+  embedTempTtlHours: Number(readEnv("LUMINA_EMBED_TEMP_TTL_HOURS") ?? 24),
   /** 匿名临时预设同时在场的数量上限 */
-  embedTempLimit: Number(process.env.LUMINA_EMBED_TEMP_LIMIT ?? 50),
+  embedTempLimit: Number(readEnv("LUMINA_EMBED_TEMP_LIMIT") ?? 50),
   /** 自托管者用 ollama/LM Studio 等本地模型时打开（默认严格禁止内网/环回上游） */
-  allowPrivateUpstream: /^(1|true|yes)$/i.test(process.env.LUMINA_ALLOW_PRIVATE_UPSTREAM ?? ""),
+  allowPrivateUpstream: /^(1|true|yes)$/i.test(readEnv("LUMINA_ALLOW_PRIVATE_UPSTREAM") ?? ""),
 };
-
-export function ensureDataDir(): void {
-  const dir = dirname(resolve(config.dbPath));
-  mkdirSync(dir, { recursive: true });
-}
 
 /** 明显的占位符片段：出现任意一个都视为未替换的示例值。 */
 const WEAK_MARKERS = ["change-me", "changeme", "your-", "example", "placeholder", "todo"];
@@ -174,15 +165,14 @@ export function isWeakMasterKey(value: string): boolean {
   return false;
 }
 
-/** 启动自检：主密钥缺失或过于简单时给出可操作的错误信息。 */
-export function assertMasterKey(): void {
+/** 主密钥是否可用（缺失 / 过短 / 弱值都不行）。 */
+export function masterKeyProblem(): string | null {
   if (config.masterKey && config.masterKey.length >= 32 && !isWeakMasterKey(config.masterKey)) {
-    return;
+    return null;
   }
-  console.error(
-    "[lumina] LUMINA_MASTER_KEY 缺失、过短或过于简单（示例值/重复串不能用），服务已停止。\n" +
-      "  请用 `openssl rand -base64 32` 生成一个随机主密钥，写入 .env：\n" +
-      "  LUMINA_MASTER_KEY=<上面命令输出的随机串>",
+  return (
+    "LUMINA_MASTER_KEY 缺失、过短或过于简单（示例值/重复串不能用），服务已停止。\n" +
+    "  请用 `openssl rand -base64 32` 生成一个随机主密钥，写入 .env：\n" +
+    "  LUMINA_MASTER_KEY=<上面命令输出的随机串>"
   );
-  process.exit(1);
 }
