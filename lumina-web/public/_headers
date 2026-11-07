@@ -1,0 +1,13 @@
+# 静态资源由 Workers Assets 直接返回，不经过 Worker 代码，
+# 所以这里的安全头要与 lumina-api/src/app.ts 的 SECURITY_HEADERS 保持一致。
+# 注意：CSP 里不能写 frame-ancestors 'none' —— /embed.html 就是要被第三方站点 iframe 的。
+
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  Strict-Transport-Security: max-age=31536000
+
+# 文件名带内容哈希，可以永久缓存；HTML 走默认的 must-revalidate
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
