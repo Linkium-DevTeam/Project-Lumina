@@ -79,9 +79,10 @@ export interface ChatResultDto {
 }
 
 /** SSE 事件（chat/stream）：
- *  meta    → { provider, model, source }
+ *  meta    → { provider, model, source, keyId }
  *  delta   → { text }
- *  mood    → { mood }
- *  done    → { usage, messageId }
+ *  mood    → { emotion, intensity }
+ *  care    → { level, minor? }（仅在模型检出危机信号时出现）
+ *  done    → { provider, model, source, messageId, text, care }（不含 usage：流式上游不回传）
  *  error   → { code, message }
  */

@@ -19,6 +19,12 @@ services:
       - "8787:8787"
     volumes:
       - lumina-data:/app/lumina-api/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8787/api/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
 volumes:
   lumina-data:

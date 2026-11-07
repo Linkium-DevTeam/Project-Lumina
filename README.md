@@ -45,7 +45,7 @@ docker run -p 8787:8787 -e LUMINA_MASTER_KEY=$(openssl rand -base64 32) -e LUMIN
 npx @linkium-devteam/lumina-api
 ```
 
-要求：Node.js ≥ 22.5（使用内置 `node:sqlite`，无任何原生依赖、无外部服务）。
+要求：Node.js ≥ 22.13（使用内置 `node:sqlite`，无任何原生依赖、无外部服务）。
 
 > `LUMINA_MOCK=true` 是内置演示提供商：不配任何真实 Key 即可体验完整流程（注册 → 对话 → 情绪光球 → 互助池）。
 
@@ -134,7 +134,9 @@ API.md         # 完整 API 说明（curl 示例）
 
 **自定义 Key 支持三种 API 原生格式**：`openai`（默认，兼容海量聚合/中转）、`anthropic`（Claude Messages API）、`gemini`（Google 原生 generateContent）——同一把 Claude 或 Gemini 钥匙不必经过任何转换网关，服务端直接按原生协议调用。
 
-**上游安全**：用户提供的 baseUrl 在创建与调用时都会做 SSRF 校验（仅 http/https、拒绝内网/环回/保留地址）；自托管者要接 ollama/LM Studio 等本地模型时，设 `LUMINA_ALLOW_PRIVATE_UPSTREAM=true` 放行。
+**上游安全**：用户提供的 baseUrl 在创建与调用时都会做 SSRF 校验（仅 http/https、拒绝内网/环回/保留地址、不跟随重定向、校验 DNS 解析结果）；自托管者要接 ollama/LM Studio 等本地模型时，设 `LUMINA_ALLOW_PRIVATE_UPSTREAM=true` 放行。上游错误对客户端只返回错误类别（如 `deepseek:HTTP 401`），详情脱敏后写入服务端日志。
+
+**部署安全**：默认仅监听 `127.0.0.1`（对外部署设 `HOST=0.0.0.0`）；反向代理后启用真实 IP 限流设 `LUMINA_TRUST_PROXY=true`；`LUMINA_MASTER_KEY` 启动时会做弱值自检，请勿使用示例值。页面响应自带 CSP / nosniff / no-referrer 安全头。
 
 ## 陪伴者人设与心理安全
 
@@ -148,10 +150,11 @@ API.md         # 完整 API 说明（curl 示例）
 ## API 概览
 
 ```
-POST /api/v1/auth/register      设备注册（匿名、幂等，deviceId 即凭证）
+POST /api/v1/auth/register      设备注册（匿名；服务端签发 deviceSecret 设备凭证）
+POST /api/v1/auth/leave-embed   解除嵌入预设绑定
 GET  /api/v1/me                 身份 + 互助模式
 GET/POST/DELETE /api/v1/keys    钥匙管理（密文落库）
-POST /api/v1/keys/:id/donate    捐入互助池
+POST /api/v1/keys/:id/donate    捐入互助池（仅限官方域名直连的钥匙）
 POST /api/v1/keys/:id/withdraw  撤回
 GET  /api/v1/pool               池状态与今日配额
 POST /api/v1/chat               对话（阻塞式）

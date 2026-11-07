@@ -102,6 +102,10 @@ export function providerDefault(id: string): ProviderDefault | undefined {
 
 export const config = {
   port: Number(process.env.PORT ?? 8787),
+  /** 监听地址：默认只绑环回，暴露到公网需显式设置 HOST 并自备反向代理/TLS */
+  host: process.env.HOST ?? "127.0.0.1",
+  /** 反向代理后置时打开：仅此时才信任 x-forwarded-for，否则用 socket 对端地址 */
+  trustProxy: /^(1|true|yes)$/i.test(process.env.LUMINA_TRUST_PROXY ?? ""),
   masterKey: process.env.LUMINA_MASTER_KEY ?? "",
   dbPath: process.env.LUMINA_DB_PATH ?? "./data/lumina.db",
   mock: /^(1|true|yes)$/i.test(process.env.LUMINA_MOCK ?? ""),
@@ -122,12 +126,63 @@ export function ensureDataDir(): void {
   mkdirSync(dir, { recursive: true });
 }
 
-/** 启动自检：主密钥缺失时给出可操作的错误信息。 */
+/** 明显的占位符片段：出现任意一个都视为未替换的示例值。 */
+const WEAK_MARKERS = ["change-me", "changeme", "your-", "example", "placeholder", "todo"];
+
+/** 常见的顺序串（去掉分隔符后逐字比对）。 */
+const SEQUENCES = [
+  "0123456789",
+  "abcdefghijklmnopqrstuvwxyz",
+  "abcdefghijklmnopqrstuvwxyz0123456789",
+  "0123456789abcdefghijklmnopqrstuvwxyz",
+];
+
+/** 最短重复周期（用于识别 abcabcabc… 这类伪随机串）。 */
+function shortestPeriod(s: string): number {
+  for (let p = 1; p <= Math.min(32, s.length >> 1); p++) {
+    if (s.length % p !== 0) continue;
+    if (s.slice(p) === s.slice(0, s.length - p)) return p;
+  }
+  return s.length;
+}
+
+/** 是否是单调递增的字符游程（0123… / abcd…）。 */
+function isMonotonicRun(s: string): boolean {
+  for (let i = 1; i < s.length; i++) {
+    if (s.charCodeAt(i) - s.charCodeAt(i - 1) !== 1) return false;
+  }
+  return s.length > 0;
+}
+
+/**
+ * 主密钥弱值启发：长度达标不代表安全。
+ * 拒绝占位符、字符种类过少（<8 种）、顺序串与短周期重复串。
+ */
+export function isWeakMasterKey(value: string): boolean {
+  const lower = value.toLowerCase();
+  if (WEAK_MARKERS.some((m) => lower.includes(m))) return true;
+  // 随机 32 字节 base64 的字符种类远超 8；去重后不足 8 种基本只能是弱值
+  if (new Set(value).size < 8) return true;
+
+  const compact = lower.replace(/[^a-z0-9]/g, "");
+  if (compact.length >= 8) {
+    if (isMonotonicRun(compact)) return true;
+    // 以 0123456789 / abcdefgh… 开头，或本身就是某个标准序列的前缀
+    if (SEQUENCES.some((seq) => compact.startsWith(seq) || seq.startsWith(compact))) return true;
+    if (shortestPeriod(compact) <= 16) return true;
+  }
+  return false;
+}
+
+/** 启动自检：主密钥缺失或过于简单时给出可操作的错误信息。 */
 export function assertMasterKey(): void {
-  if (config.masterKey && config.masterKey.length >= 32) return;
+  if (config.masterKey && config.masterKey.length >= 32 && !isWeakMasterKey(config.masterKey)) {
+    return;
+  }
   console.error(
-    "[lumina] LUMINA_MASTER_KEY 缺失或不足 32 字节。\n" +
-      "  请复制 .env.example 为 .env 并设置：openssl rand -base64 32",
+    "[lumina] LUMINA_MASTER_KEY 缺失、过短或过于简单（示例值/重复串不能用），服务已停止。\n" +
+      "  请用 `openssl rand -base64 32` 生成一个随机主密钥，写入 .env：\n" +
+      "  LUMINA_MASTER_KEY=<上面命令输出的随机串>",
   );
   process.exit(1);
 }

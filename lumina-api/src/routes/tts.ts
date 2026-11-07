@@ -4,7 +4,7 @@ import { decryptSecret } from "../crypto.js";
 import { listKeys, markKeyUsed } from "../db.js";
 import { Errors } from "../errors.js";
 import { RateLimiter } from "../ratelimit.js";
-import { resolveBaseUrl } from "../provider.js";
+import { resolveBaseUrl, sanitizeUpstreamError } from "../provider.js";
 import type { Env } from "../env.js";
 import { requireAuth } from "./auth.js";
 
@@ -80,9 +80,10 @@ ttsRoutes.post("/", requireAuth(), async (c) => {
           response_format: "mp3",
         }),
         signal: c.req.raw.signal,
+        redirect: "error",
       });
       if (!res.ok || !res.body) {
-        failures.push(await res.text().catch(() => `HTTP ${res.status}`));
+        failures.push(sanitizeUpstreamError(await res.text().catch(() => `HTTP ${res.status}`)));
         continue;
       }
       markKeyUsed(cand.keyId);
@@ -94,7 +95,7 @@ ttsRoutes.post("/", requireAuth(), async (c) => {
         },
       });
     } catch (e) {
-      failures.push(e instanceof Error ? e.message : String(e));
+      failures.push(sanitizeUpstreamError(e instanceof Error ? e.message : String(e)));
     }
   }
   throw Errors.providerUnavailable(`语音合成失败（${failures.join("；").slice(0, 300)}）`);

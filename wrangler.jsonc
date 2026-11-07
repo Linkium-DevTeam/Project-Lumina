@@ -6,15 +6,16 @@
   "main": "cf-worker/index.ts",
   "compatibility_date": "2025-11-01",
   "observability": { "enabled": true },
-  "vars": {
-    "LUMINA_MOCK": "true"
-  },
+  // 注意：不要在 vars 里放 LUMINA_MOCK=true —— 演示模式只允许在 .dev.vars / 本地演示开启，
+  // 线上开启等于提供匿名免费 LLM 出口。需要演示时：wrangler deploy --var LUMINA_MOCK:true
   "containers": [
     {
       "name": "lumina-app",
       "class_name": "LuminaContainer",
       "image": "./Dockerfile",
-      "max_instances": 5
+      // 单实例有状态架构（SQLite + 内存态），worker 代码固定路由到 "shared" 实例；
+      // 多实例会导致数据 split-brain，请勿调大
+      "max_instances": 1
     }
   ],
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["LuminaContainer"] }]

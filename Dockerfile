@@ -18,7 +18,12 @@ COPY lumina-api/package.json ./lumina-api/package.json
 RUN npm ci --omit=dev --workspace lumina-api
 COPY --from=build /app/lumina-api/dist ./lumina-api/dist
 COPY --from=build /app/lumina-web/dist ./lumina-web/dist
+# 数据目录归属 node 用户（命名卷首次挂载会继承镜像内属主）
+RUN mkdir -p /app/lumina-api/data && chown -R node:node /app/lumina-api/data
 WORKDIR /app/lumina-api
+USER node
 EXPOSE 8787
 VOLUME ["/app/lumina-api/data"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
+  CMD wget -qO- http://127.0.0.1:8787/api/healthz || exit 1
 CMD ["node", "dist/index.js"]

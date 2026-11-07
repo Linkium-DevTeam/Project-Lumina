@@ -10,4 +10,5 @@ dist/
 data/
 .DS_Store
 .mimosa/
+.workbuddy/
 lumina-api/web-dist/

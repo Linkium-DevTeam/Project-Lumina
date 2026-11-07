@@ -8,10 +8,17 @@ export const moodRoutes = new Hono<Env>();
 
 moodRoutes.use("*", requireAuth());
 
+/** limit 解析：非数字（NaN）一律回退默认值，避免 SQL 参数变 NaN。 */
+function parseLimit(raw: string | undefined, fallback: number, max: number): number {
+  const n = Number.parseInt(raw ?? "", 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(1, n));
+}
+
 /** 最近 N 条助手消息的情绪轨迹——光球"心情条纹"的数据源。 */
 moodRoutes.get("/", (c) => {
   const userId = c.get("userId");
-  const limit = Math.min(60, Math.max(1, Number(c.req.query("limit") ?? 24)));
+  const limit = parseLimit(c.req.query("limit"), 24, 60);
   const rows = db
     .prepare(
       "SELECT emotion, intensity, created_at FROM chat_logs " +
@@ -40,7 +47,7 @@ moodRoutes.get("/", (c) => {
 /** 对话存档（文本），供客户端会话恢复；内容明文仅限本人读取。 */
 moodRoutes.get("/logs", (c) => {
   const userId = c.get("userId");
-  const limit = Math.min(200, Math.max(1, Number(c.req.query("limit") ?? 50)));
+  const limit = parseLimit(c.req.query("limit"), 50, 200);
   const rows = db
     .prepare(
       "SELECT role, content, care, created_at FROM chat_logs WHERE user_id = ? ORDER BY id DESC LIMIT ?",

@@ -1,12 +1,12 @@
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
-import { addLog, db, type ChatLogRow } from "../db.js";
+import { addLog, db, withTx, type ChatLogRow } from "../db.js";
 import { Errors } from "../errors.js";
 import { RateLimiter } from "../ratelimit.js";
 import { buildSystemPrompt } from "../persona.js";
 import { parseReply, visibleSoFar } from "../emotion.js";
 import { routeAndCall, routeAndStream, type RouteMeta } from "../router.js";
-import type { ChatMessage } from "../provider.js";
+import { isClientAbort, type ChatMessage } from "../provider.js";
 import { isEmotion } from "../types.js";
 import type { Env } from "../env.js";
 import { requireAuth } from "./auth.js";
@@ -99,6 +99,18 @@ function routeContext(c: import("hono").Context<Env>, body: ChatBody) {
 
 chatRoutes.use("*", requireAuth());
 
+/** 清空当前用户的对话存档（"新的开始"）。心情轨迹随之清空，身份与钥匙不受影响。 */
+chatRoutes.delete("/history", (c) => {
+  const user = c.get("user");
+  const info = db.prepare("DELETE FROM chat_logs WHERE user_id = ?").run(user.id);
+  return c.json({
+    success: true,
+    code: "OK",
+    message: null,
+    data: { cleared: Number(info.changes ?? 0) },
+  });
+});
+
 /** 非流式对话（兼容旧协议 / 简单集成）。 */
 chatRoutes.post("/", async (c) => {
   const user = c.get("user");
@@ -109,13 +121,16 @@ chatRoutes.post("/", async (c) => {
   const result = await routeAndCall(routeContext(c, body), messages, c.req.raw.signal);
   const { text, mood, care } = parseReply(result.text);
 
-  addLog(user.id, "user", body.message);
-  addLog(user.id, "assistant", text, {
-    provider: result.meta.provider,
-    source: result.meta.source,
-    emotion: mood.emotion,
-    intensity: mood.intensity,
-    care: care ? JSON.stringify(care) : null,
+  // 用户消息与助手回复成对落库，避免中途崩溃留下半条对话
+  withTx(() => {
+    addLog(user.id, "user", body.message);
+    addLog(user.id, "assistant", text, {
+      provider: result.meta.provider,
+      source: result.meta.source,
+      emotion: mood.emotion,
+      intensity: mood.intensity,
+      care: care ? JSON.stringify(care) : null,
+    });
   });
 
   return c.json({
@@ -149,6 +164,7 @@ chatRoutes.post("/stream", async (c) => {
     let full = "";
     let sent = "";
     let closed = false;
+    let deltaSent = false;
     c.req.raw.signal.addEventListener("abort", () => {
       closed = true;
     });
@@ -164,10 +180,14 @@ chatRoutes.post("/stream", async (c) => {
           if (vis.length > sent.length) {
             const chunk = vis.slice(sent.length);
             sent = vis;
+            deltaSent = true;
             await sse.writeSSE({ event: "delta", data: JSON.stringify({ text: chunk }) });
           }
         }
       }
+      // 客户端已断开：不落库半截回复，也不补发 mood/done
+      if (closed) return;
+
       const { text, mood, care } = parseReply(full);
       await sse.writeSSE({ event: "mood", data: JSON.stringify(mood) });
       if (care) {
@@ -193,6 +213,18 @@ chatRoutes.post("/stream", async (c) => {
         }),
       });
     } catch (e) {
+      // 客户端主动断开：连接本来就没人在听，静默结束
+      if (isClientAbort(e) || closed) return;
+
+      if (deltaSent) {
+        // 已经吐过正文：不能再降级或落库半截文本，只能告知中断
+        await sse.writeSSE({
+          event: "error",
+          data: JSON.stringify({ code: "UPSTREAM_INTERRUPTED", message: "上游连接中断，请重试" }),
+        }).catch(() => {});
+        return;
+      }
+
       const be = e as { code?: string; message?: string };
       await sse.writeSSE({
         event: "error",
@@ -200,7 +232,7 @@ chatRoutes.post("/stream", async (c) => {
           code: be.code ?? "INTERNAL",
           message: be.message ?? "服务异常",
         }),
-      });
+      }).catch(() => {});
     }
   });
 });

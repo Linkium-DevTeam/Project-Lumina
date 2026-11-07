@@ -1,6 +1,7 @@
 import { Hono } from "hono";
-import { createUser, getUser, getUserByDevice, setAidMode } from "../db.js";
+import { getUser, setAidMode, setUserEmbedPreset } from "../db.js";
 import { issueToken, newDeviceId, verifyToken } from "../crypto.js";
+import { parseDeviceSecret, resolveDeviceUser } from "../device.js";
 import { Errors } from "../errors.js";
 import type { UserDto } from "../types.js";
 import type { Env } from "../env.js";
@@ -13,10 +14,10 @@ function toDto(u: { id: number; nickname: string; created_at: string }): UserDto
 
 /**
  * 设备注册（幂等）：同一 deviceId 重复注册返回既有身份。
- * 匿名优先——深夜需要陪伴的人，不该先被一堵注册墙拦住。
+ * 但身份归属由 deviceSecret 把关——只报 deviceId 不再能重发 token。
  */
 authRoutes.post("/register", async (c) => {
-  const body = await c.req.json().catch(() => ({}));
+  const body = ((await c.req.json().catch(() => ({}))) ?? {}) as Record<string, unknown>;
   const deviceId = typeof body.deviceId === "string" && body.deviceId ? body.deviceId : newDeviceId();
   const nickname =
     typeof body.nickname === "string" && body.nickname.trim()
@@ -25,25 +26,33 @@ authRoutes.post("/register", async (c) => {
 
   if (deviceId.length > 128) throw Errors.badRequest("deviceId 过长");
 
-  let user = getUserByDevice(deviceId);
-  if (!user) {
-    user = createUser(deviceId, nickname);
-  }
-  // deviceId 即持有凭证：重复注册重发 token，避免客户端丢 token 后身份永久丢失。
+  const providedSecret = parseDeviceSecret(body.deviceSecret);
+  const { user, deviceSecret } = resolveDeviceUser({
+    deviceId,
+    nickname,
+    // 普通注册不绑定嵌入预设；既有用户的绑定不受影响
+    embedPresetId: null,
+    providedSecret,
+  });
+
   const token = issueToken(user.id);
   return c.json({
     success: true,
     code: "OK",
     message: null,
-    data: { userId: user.id, token, user: toDto(user), deviceId },
+    data: {
+      userId: user.id,
+      token,
+      user: toDto(user),
+      deviceId,
+      ...(deviceSecret ? { deviceSecret } : {}),
+    },
   });
 });
 
 /** token 换身份（客户端启动时校验本地存储的 token）。 */
 authRoutes.get("/whoami", requireAuth(), (c) => {
-  const userId = c.get("userId");
-  const user = getUser(userId);
-  if (!user) throw Errors.unauthorized();
+  const user = c.get("user");
   return c.json({
     success: true,
     code: "OK",
@@ -58,6 +67,13 @@ authRoutes.post("/aid-mode", requireAuth(), async (c) => {
   if (typeof body.enabled !== "boolean") throw Errors.badRequest("enabled 必须为布尔值");
   setAidMode(userId, body.enabled);
   return c.json({ success: true, code: "OK", message: null, data: { enabled: body.enabled } });
+});
+
+/** 解除嵌入预设绑定，回到普通路由（自有 Key / 互助池）。 */
+authRoutes.post("/leave-embed", requireAuth(), (c) => {
+  const user = c.get("user");
+  setUserEmbedPreset(user.id, null);
+  return c.json({ success: true, code: "OK", message: null, data: { ok: true } });
 });
 
 /** token 挂载中间件（供其他模块复用）。 */

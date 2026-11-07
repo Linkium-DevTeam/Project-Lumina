@@ -1,11 +1,11 @@
 import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
-import { readFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertMasterKey, config } from "./config.js";
 import { buildApp } from "./app.js";
+import { closeDb } from "./db.js";
 
 assertMasterKey();
 
@@ -21,34 +21,59 @@ const webDist =
     resolve(process.cwd(), "web-dist"),
   ].find((p) => existsSync(p)) ?? resolve(process.cwd(), "../lumina-web/dist");
 
+// SPA 入口只读一次：前端重新构建后重启进程即可，避免每个请求都读盘
+const indexHtml = (() => {
+  const p = resolve(webDist, "index.html");
+  return existsSync(p) ? readFileSync(p, "utf8") : null;
+})();
+
 app.use("*", serveStatic({ root: webDist }));
 
-app.get("*", async (c) => {
+app.get("*", (c) => {
   // SPA 回退：非 API 路径统一回 index.html
   if (c.req.path.startsWith("/api/")) {
     return c.json({ success: false, code: "NOT_FOUND", message: "接口不存在", data: null }, 404);
   }
-  const indexPath = resolve(webDist, "index.html");
-  if (!existsSync(indexPath)) {
+  if (indexHtml === null) {
     return c.text("lumina-web 尚未构建：请先运行 npm run build", 404);
   }
-  const html = await readFile(indexPath, "utf8");
-  return c.html(html);
+  return c.html(indexHtml);
 });
 
-const server = serve({ fetch: app.fetch, port: config.port }, (info) => {
-  console.log(`
+const isLoopback =
+  config.host === "127.0.0.1" || config.host === "::1" || config.host === "localhost";
+
+const server = serve(
+  { fetch: app.fetch, port: config.port, hostname: config.host },
+  (info) => {
+    console.log(`
   🕯️  微光 Lumina v2.0 已点亮
-      本机访问   http://localhost:${info.port}
+      监听地址   http://${config.host}:${info.port}
       数据文件   ${config.dbPath}
       演示模式   ${config.mock ? "开启（mock 提供商）" : "关闭"}
+      反向代理   ${config.trustProxy ? "信任 x-forwarded-for" : "不信任 x-forwarded-for"}
   `);
-});
+    if (!isLoopback) {
+      console.warn(
+        `[lumina] 警告：服务已绑定到 ${config.host}，不再只有本机能访问。\n` +
+          "  请务必置于反向代理与 TLS 之后，并只开放必要端口。",
+      );
+    }
+  },
+);
+
+function shutdown(): void {
+  console.log("\n[lumina] 吹灭蜡烛，晚安。");
+  server.close(() => {
+    closeDb();
+    process.exit(0);
+  });
+  setTimeout(() => {
+    closeDb();
+    process.exit(0);
+  }, 2000).unref();
+}
 
 for (const sig of ["SIGINT", "SIGTERM"] as const) {
-  process.on(sig, () => {
-    console.log("\n[lumina] 吹灭蜡烛，晚安。");
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 2000).unref();
-  });
+  process.on(sig, shutdown);
 }

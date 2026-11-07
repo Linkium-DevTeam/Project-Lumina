@@ -6,11 +6,12 @@ import {
   getKey,
   listKeys,
   setKeyStatus,
+  withTx,
 } from "../db.js";
 import { encryptSecret } from "../crypto.js";
 import { Errors } from "../errors.js";
 import { providerDefault, providers } from "../config.js";
-import { isApiFormat, validateUpstreamUrl } from "../provider.js";
+import { isApiFormat, isOfficialBaseUrl, validateUpstreamUrl } from "../provider.js";
 import type { KeyDto } from "../types.js";
 import type { Env } from "../env.js";
 import { requireAuth } from "./auth.js";
@@ -138,9 +139,16 @@ keyRoutes.post("/:id/donate", (c) => {
   const key = getKey(id);
   if (!key || key.owner_id !== userId) throw Errors.notFound("Key 不存在");
   if (key.status === "pool") throw Errors.conflict("该 Key 已在互助池中");
-  setKeyStatus(id, "pool");
-  addLog(userId, "assistant", "（你把一把钥匙放进了互助池，谢谢你为陌生人点灯。）", {
-    source: "pool",
+  // 自定义中转地址等于把受助者的对话交给捐赠者：只接受官方域名
+  if (!isOfficialBaseUrl(key.provider, key.base_url)) {
+    throw Errors.badRequest("含自定义中转地址的钥匙不能捐入互助池（受助者的对话会被转发到该地址）");
+  }
+  // 改状态与系统提示日志同事务：不允许出现"进了池却没有记录"的中间态
+  withTx(() => {
+    setKeyStatus(id, "pool");
+    addLog(userId, "assistant", "（你把一把钥匙放进了互助池，谢谢你为陌生人点灯。）", {
+      source: "pool",
+    });
   });
   return c.json({ success: true, code: "OK", message: null, data: toKeyDto(getKey(id)!) });
 });

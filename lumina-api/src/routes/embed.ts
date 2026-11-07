@@ -5,18 +5,16 @@ import {
   countLiveEmbeds,
   createEmbed,
   deleteEmbed,
-  findEmbedIdByManageHash,
   getEmbed,
   getEmbedLive,
-  createUser,
-  getUserByDevice,
   listEmbeds,
   purgeExpiredEmbeds,
   setUserEmbedPreset,
 } from "../db.js";
-import { encryptSecret, issueToken, newDeviceId } from "../crypto.js";
+import { encryptSecret, issueToken, newDeviceId, safeEqual } from "../crypto.js";
+import { parseDeviceSecret, resolveDeviceUser } from "../device.js";
 import { BizError, Errors } from "../errors.js";
-import { isApiFormat, validateUpstreamUrl } from "../provider.js";
+import { isApiFormat, isOfficialBaseUrl, validateUpstreamUrl } from "../provider.js";
 import type { Env } from "../env.js";
 
 /**
@@ -34,7 +32,7 @@ export const embedRoutes = new Hono<Env>();
 
 function isAdmin(c: import("hono").Context<Env>): boolean {
   const token = (c.req.header("authorization") ?? "").replace(/^Bearer\s+/i, "");
-  return !!config.adminToken && !!token && token === config.adminToken;
+  return !!config.adminToken && !!token && safeEqual(token, config.adminToken);
 }
 
 const hashToken = (t: string) => createHash("sha256").update(t).digest("hex");
@@ -145,11 +143,7 @@ embedRoutes.delete("/:id", async (c) => {
   if (!isAdmin(c)) {
     // 非管理员：可用创建时返回的一次性 manageToken 删除自己的预设
     const token = c.req.header("x-embed-token") ?? "";
-    if (
-      !embed.manage_hash ||
-      !token ||
-      hashToken(token) !== embed.manage_hash
-    ) {
+    if (!embed.manage_hash || !token || !safeEqual(hashToken(token), embed.manage_hash)) {
       throw Errors.unauthorized("需要 LUMINA_ADMIN_TOKEN 或创建时返回的 manageToken");
     }
   }
@@ -169,6 +163,12 @@ embedRoutes.post("/temp", async (c) => {
   }
   const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
   const input = validatePreset(body);
+
+  // 匿名预设会把创建者的上游地址用在所有访客身上：只允许官方域名，
+  // 否则就是把陌生人的对话引到自定义中转服务器。
+  if (!isOfficialBaseUrl(input.provider, input.baseUrl)) {
+    throw Errors.badRequest("匿名临时预设只允许官方域名，含自定义中转地址的预设请用管理接口创建");
+  }
 
   const id = `emb_${randomBytes(6).toString("base64url")}`;
   const manageToken = randomBytes(18).toString("base64url");
@@ -214,16 +214,25 @@ embedRoutes.post("/:id/session", async (c) => {
   const e = getEmbedLive(c.req.param("id") ?? "");
   if (!e) throw Errors.notFound("嵌入配置不存在或已过期");
 
-  const body = (await c.req.json().catch(() => ({}))) as { deviceId?: unknown };
+  const body = ((await c.req.json().catch(() => ({}))) ?? {}) as {
+    deviceId?: unknown;
+    deviceSecret?: unknown;
+  };
   const deviceId =
     typeof body.deviceId === "string" && body.deviceId.length >= 8 && body.deviceId.length <= 128
       ? body.deviceId
       : newDeviceId();
+  const providedSecret = parseDeviceSecret(body.deviceSecret);
 
-  let user = getUserByDevice(deviceId);
-  if (!user) {
-    user = createUser(deviceId, e.label || "朋友", e.id);
-  } else if (user.embed_preset_id !== e.id) {
+  const { user, deviceSecret, created } = resolveDeviceUser({
+    deviceId,
+    nickname: e.label || "朋友",
+    embedPresetId: e.id,
+    providedSecret,
+  });
+
+  // 本人凭证确认过的老访客：允许把绑定切到当前预设
+  if (!created && user.embed_preset_id !== e.id) {
     setUserEmbedPreset(user.id, e.id);
   }
 
@@ -235,6 +244,7 @@ embedRoutes.post("/:id/session", async (c) => {
       deviceId,
       token: issueToken(user.id),
       user: { id: user.id, nickname: user.nickname },
+      ...(deviceSecret ? { deviceSecret } : {}),
       ...publicView(e),
     },
   });

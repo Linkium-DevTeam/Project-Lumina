@@ -26,17 +26,20 @@ function run(sql: string): void {
   db.prepare(sql).run();
 }
 
-run("PRAGMA journal_mode = WAL;");
+// busy_timeout 必须最先设置：切 WAL 需要短暂独占锁，
+// 多个测试/进程同时打开同一文件时，否则会立刻抛 "database is locked"。
 run("PRAGMA busy_timeout = 5000;");
+run("PRAGMA journal_mode = WAL;");
 run("PRAGMA foreign_keys = ON;");
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS users (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    device_id   TEXT NOT NULL UNIQUE,
-    nickname    TEXT NOT NULL,
-    aid_mode    INTEGER NOT NULL DEFAULT 0,
-    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id     TEXT NOT NULL UNIQUE,
+    nickname      TEXT NOT NULL,
+    aid_mode      INTEGER NOT NULL DEFAULT 0,
+    device_secret TEXT,
+    created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
   )`,
   `CREATE TABLE IF NOT EXISTS api_keys (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -88,6 +91,9 @@ const SCHEMA = [
     created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
   )`,
   `CREATE INDEX IF NOT EXISTS idx_logs_user ON chat_logs(user_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_keys_pool ON api_keys(status, provider, last_used_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_embeds_manage ON embeds(manage_hash)`,
+  `CREATE INDEX IF NOT EXISTS idx_logs_user_role ON chat_logs(user_id, role, id)`,
 ];
 
 for (const stmt of SCHEMA) run(stmt);
@@ -104,6 +110,9 @@ if (!logCols.some((c) => c.name === "care")) {
 const userCols = db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>;
 if (!userCols.some((c) => c.name === "embed_preset_id")) {
   run("ALTER TABLE users ADD COLUMN embed_preset_id TEXT");
+}
+if (!userCols.some((c) => c.name === "device_secret")) {
+  run("ALTER TABLE users ADD COLUMN device_secret TEXT");
 }
 const embedCols = db.prepare("PRAGMA table_info(embeds)").all() as Array<{ name: string }>;
 if (embedCols.length > 0 && !embedCols.some((c) => c.name === "manage_hash")) {
@@ -124,6 +133,8 @@ export interface UserRow {
   nickname: string;
   aid_mode: number;
   embed_preset_id: string | null;
+  /** 设备密钥的 SHA-256 hex；旧库/旧用户可能为 null */
+  device_secret: string | null;
   created_at: string;
 }
 
@@ -166,6 +177,7 @@ export interface ChatLogRow {
   source: string | null;
   emotion: string | null;
   intensity: number | null;
+  care: string | null;
   created_at: string;
 }
 
@@ -177,13 +189,21 @@ export function getUserByDevice(deviceId: string): UserRow | undefined {
   return db.prepare("SELECT * FROM users WHERE device_id = ?").get(deviceId) as UserRow | undefined;
 }
 
-export function createUser(deviceId: string, nickname: string, embedPresetId: string | null = null): UserRow {
-  db.prepare("INSERT INTO users (device_id, nickname, embed_preset_id) VALUES (?, ?, ?)").run(
-    deviceId,
-    nickname,
-    embedPresetId,
-  );
+export function createUser(
+  deviceId: string,
+  nickname: string,
+  embedPresetId: string | null = null,
+  deviceSecretHash: string | null = null,
+): UserRow {
+  db.prepare(
+    "INSERT INTO users (device_id, nickname, embed_preset_id, device_secret) VALUES (?, ?, ?, ?)",
+  ).run(deviceId, nickname, embedPresetId, deviceSecretHash);
   return getUserByDevice(deviceId)!;
+}
+
+/** 绑定/轮换设备密钥（只存哈希）。 */
+export function setUserDeviceSecret(userId: number, deviceSecretHash: string): void {
+  db.prepare("UPDATE users SET device_secret = ? WHERE id = ?").run(deviceSecretHash, userId);
 }
 
 export function setUserEmbedPreset(userId: number, presetId: string | null): void {
@@ -267,26 +287,39 @@ export function getKey(id: number): KeyRow | undefined {
   return db.prepare("SELECT * FROM api_keys WHERE id = ?").get(id) as KeyRow | undefined;
 }
 
+/** 池候选一次最多取 8 把（按 last_used_at 轮转），避免一次请求遍历整池。 */
+const POOL_CANDIDATE_LIMIT = 8;
+
 export function listPoolKeys(provider?: string): KeyRow[] {
   if (provider) {
     return db
       .prepare(
         "SELECT * FROM api_keys WHERE status = 'pool' AND provider = ? " +
-          "ORDER BY last_used_at IS NOT NULL, last_used_at, id",
+          "ORDER BY last_used_at IS NOT NULL, last_used_at, id LIMIT ?",
       )
-      .all(provider) as unknown as KeyRow[];
+      .all(provider, POOL_CANDIDATE_LIMIT) as unknown as KeyRow[];
   }
   return db
     .prepare(
       "SELECT * FROM api_keys WHERE status = 'pool' " +
-        "ORDER BY last_used_at IS NOT NULL, last_used_at, id",
+        "ORDER BY last_used_at IS NOT NULL, last_used_at, id LIMIT ?",
     )
-    .all() as unknown as KeyRow[];
+    .all(POOL_CANDIDATE_LIMIT) as unknown as KeyRow[];
 }
 
 export function markKeyUsed(id: number): void {
   db.prepare("UPDATE api_keys SET last_used_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?")
     .run(id);
+}
+
+/** Key 级错误（401/402/403 等）累计；达到 10 次后候选过滤会跳过该 Key。 */
+export function bumpKeyFail(id: number): void {
+  db.prepare("UPDATE api_keys SET fail_count = fail_count + 1 WHERE id = ?").run(id);
+}
+
+/** 调用成功即清零，避免偶发失败累积报废一把好 Key。 */
+export function resetKeyFail(id: number): void {
+  db.prepare("UPDATE api_keys SET fail_count = 0 WHERE id = ?").run(id);
 }
 
 export function setKeyStatus(id: number, status: "private" | "pool"): void {
@@ -308,11 +341,26 @@ export function getPoolUsage(userId: number, day: string, kind: "pool"): number 
   return row?.requests ?? 0;
 }
 
-export function bumpPoolUsage(userId: number, day: string, kind: "pool"): void {
+/**
+ * 原子占位一条互助配额：单条 SQL 完成「检查上限 + 自增」，
+ * 并发请求不会同时通过检查（靠 changes 判断是否抢到）。
+ */
+export function tryConsumePoolQuota(userId: number, day: string, limit: number): boolean {
+  const r = db
+    .prepare(
+      `INSERT INTO pool_usage (user_id, day, kind, requests) VALUES (?, ?, 'pool', 1)
+       ON CONFLICT (user_id, day, kind) DO UPDATE SET requests = requests + 1 WHERE requests < ?`,
+    )
+    .run(userId, day, limit);
+  return Number(r.changes) > 0;
+}
+
+/** 占位后上游最终失败：把配额还回去。 */
+export function refundPoolQuota(userId: number, day: string): void {
   db.prepare(
-    `INSERT INTO pool_usage (user_id, day, kind, requests) VALUES (?, ?, ?, 1)
-     ON CONFLICT (user_id, day, kind) DO UPDATE SET requests = requests + 1`,
-  ).run(userId, day, kind);
+    "UPDATE pool_usage SET requests = requests - 1 " +
+      "WHERE user_id = ? AND day = ? AND kind = 'pool' AND requests > 0",
+  ).run(userId, day);
 }
 
 export function countPoolKeys(): number {
@@ -350,4 +398,35 @@ export function addLog(
       extra?.care ?? null,
     );
   return db.prepare("SELECT * FROM chat_logs WHERE id = ?").get(r.lastInsertRowid) as unknown as ChatLogRow;
+}
+
+// ── 事务与生命周期 ──
+
+/**
+ * 同步事务包装：BEGIN IMMEDIATE 立即拿写锁，避免两头读后写造成的竞态。
+ * fn 必须同步（node:sqlite 是同步 API）；抛错即回滚。
+ */
+export function withTx<T>(fn: () => T): T {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = fn();
+    db.exec("COMMIT");
+    return result;
+  } catch (e) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // 事务可能已被 SQLite 自动回滚，忽略二次回滚错误
+    }
+    throw e;
+  }
+}
+
+/** 进程退出前关闭数据库（WAL checkpoint 并释放文件句柄）。 */
+export function closeDb(): void {
+  try {
+    db.close();
+  } catch {
+    // 已关闭或仍有语句在途时忽略
+  }
 }

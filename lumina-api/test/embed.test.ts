@@ -33,6 +33,7 @@ interface Envelope<T> {
 
 let presetId = "";
 let visitorToken = "";
+let visitorSecret = "";
 const tempIds: Array<{ id: string; manageToken: string }> = [];
 
 beforeAll(async () => {
@@ -78,13 +79,17 @@ describe("嵌入预设", () => {
     expect(JSON.stringify(data.data)).not.toContain("apiKey");
   });
 
-  it("访客会话：匿名注册并绑定预设", async () => {
+  it("访客会话：匿名注册并绑定预设，服务端签发 deviceSecret", async () => {
     const res = await api("POST", `/api/v1/embeds/${presetId}/session`, { deviceId });
-    const data = await json<Envelope<{ token: string; user: { id: number }; greeting: string }>>(res);
+    const data = await json<
+      Envelope<{ token: string; user: { id: number }; greeting: string; deviceSecret: string }>
+    >(res);
     expect(data.success).toBe(true);
     expect(data.data.token).toBeTruthy();
     expect(data.data.greeting).toContain("倾听伙伴");
+    expect(data.data.deviceSecret).toBeTruthy();
     visitorToken = data.data.token;
+    visitorSecret = data.data.deviceSecret;
 
     // 会话身份可用
     const me = await json<Envelope<{ user: { nickname: string } }>>(
@@ -93,6 +98,57 @@ describe("嵌入预设", () => {
       }),
     );
     expect(me.data.user.nickname).toBe("示例站点");
+  });
+
+  it("同一 deviceId 不带 deviceSecret 建会话 → 401（不能接管访客身份）", async () => {
+    const missing = await api("POST", `/api/v1/embeds/${presetId}/session`, { deviceId });
+    expect(missing.status).toBe(401);
+    expect((await json<Envelope<null>>(missing)).code).toBe("DEVICE_AUTH_FAILED");
+
+    const wrong = await api("POST", `/api/v1/embeds/${presetId}/session`, {
+      deviceId,
+      deviceSecret: `wrong-${crypto.randomUUID()}`,
+    });
+    expect(wrong.status).toBe(401);
+  });
+
+  it("本人凭证确认后可切换绑定，并可通过 leave-embed 解绑", async () => {
+    const created = await json<Envelope<{ id: string }>>(
+      await api("POST", "/api/v1/embeds", { provider: "mock", label: "另一个站点" }, ADMIN),
+    );
+    const sess = await api("POST", `/api/v1/embeds/${created.data.id}/session`, {
+      deviceId,
+      deviceSecret: visitorSecret,
+    });
+    expect(sess.status).toBe(200);
+
+    const me = await json<Envelope<{ user: { id: number } }>>(
+      await app.request("/api/v1/me", {
+        headers: { authorization: `Bearer ${visitorToken}` },
+      }),
+    );
+    const userId = me.data.user.id;
+    expect(
+      (db.prepare("SELECT embed_preset_id FROM users WHERE id = ?").get(userId) as {
+        embed_preset_id: string | null;
+      }).embed_preset_id,
+    ).toBe(created.data.id);
+
+    const left = await json<Envelope<{ ok: boolean }>>(
+      await app.request("/api/v1/auth/leave-embed", {
+        method: "POST",
+        headers: { authorization: `Bearer ${visitorToken}` },
+      }),
+    );
+    expect(left.data.ok).toBe(true);
+    expect(
+      (db.prepare("SELECT embed_preset_id FROM users WHERE id = ?").get(userId) as {
+        embed_preset_id: string | null;
+      }).embed_preset_id,
+    ).toBeNull();
+
+    // 复原绑定，供后续「嵌入会话对话走预设」用例使用
+    await api("POST", `/api/v1/embeds/${presetId}/session`, { deviceId, deviceSecret: visitorSecret });
   });
 
   it("嵌入会话对话走预设：mock 预设标记为演示来源", async () => {
@@ -163,6 +219,37 @@ describe("嵌入预设", () => {
     }
   });
 
+  it("预设过期后自动解绑并回退正常路由（不 503）", async () => {
+    const created = await json<Envelope<{ id: string }>>(
+      await api("POST", "/api/v1/embeds", { provider: "mock", label: "会失效的站点" }, ADMIN),
+    );
+    const dev = `expiring-${Date.now()}`;
+    const sess = await json<Envelope<{ token: string }>>(
+      await api("POST", `/api/v1/embeds/${created.data.id}/session`, { deviceId: dev }),
+    );
+    // 直接让预设过期（惰性淘汰）
+    db.prepare("UPDATE embeds SET expires_at = '2000-01-01T00:00:00Z' WHERE id = ?").run(
+      created.data.id,
+    );
+
+    const chat = await app.request("/api/v1/chat", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${sess.data.token}`,
+      },
+      body: JSON.stringify({ message: "还在吗" }),
+    });
+    const data = await json<Envelope<{ source: string }>>(chat);
+    expect(data.success).toBe(true);
+    expect(data.data.source).toBe("mock");
+
+    const row = db.prepare("SELECT embed_preset_id FROM users WHERE device_id = ?").get(dev) as {
+      embed_preset_id: string | null;
+    };
+    expect(row.embed_preset_id).toBeNull();
+  });
+
   it("预设不可跨用途删除：删除后对话降级失败", async () => {
     const res = await api("POST", "/api/v1/embeds", { provider: "mock" }, ADMIN);
     const created = await json<Envelope<{ id: string }>>(res);
@@ -214,6 +301,17 @@ describe("匿名临时预设", () => {
     expect(data.data.manageToken).toBeTruthy();
     expect(data.data.ttlHours).toBeGreaterThan(0);
     tempIds.push({ id: data.data.id, manageToken: data.data.manageToken });
+  });
+
+  it("匿名临时预设拒绝自定义中转地址（防止把访客对话导向创建者的服务器）", async () => {
+    const res = await api("POST", "/api/v1/embeds/temp", {
+      provider: "custom",
+      baseUrl: "https://relay.example.net/v1",
+      model: "m",
+      apiKey: `sk-${crypto.randomUUID()}`,
+    });
+    expect(res.status).toBe(400);
+    expect((await json<Envelope<null>>(res)).message).toContain("官方域名");
   });
 
   it("临时预设可正常建会话与对话", async () => {

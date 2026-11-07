@@ -14,15 +14,16 @@
 }
 ```
 
-`success=false` 时，`code` 为错误码（`BAD_REQUEST` / `UNAUTHORIZED` / `CONFLICT` / `RATE_LIMITED` / `PROVIDER_UNAVAILABLE` / `UPSTREAM_ERROR` …），`message` 为人类可读信息。
+`success=false` 时，`code` 为错误码（`BAD_REQUEST` / `UNAUTHORIZED` / `DEVICE_AUTH_FAILED` / `CONFLICT` / `RATE_LIMITED` / `PAYLOAD_TOO_LARGE`（请求体 >64KB）/ `PROVIDER_UNAVAILABLE` / `UPSTREAM_ERROR` …），`message` 为人类可读信息。上游失败详情不会回传客户端（只回 `provider:类别`，如 `deepseek:HTTP 401`），详见服务端日志。
 
 ---
 
 ## 1. 设备注册
 
-匿名注册，`deviceId` 由客户端生成并妥善保管（uuid 即可）。同一 `deviceId` 重复注册返回既有身份并**重发 token**——deviceId 即持有凭证。
+匿名注册，`deviceId` 由客户端生成并妥善保管（uuid 即可）。**首次注册由服务端签发 `deviceSecret` 设备凭证**（也可自备，16~512 字符），客户端必须与 deviceId 一起保存；同一 `deviceId` 再次注册必须携带匹配的 `deviceSecret`，否则返回 401 `DEVICE_AUTH_FAILED`，不会重发 token。
 
 ```bash
+# 首次注册
 curl -X POST http://localhost:8787/api/v1/auth/register \
   -H "Content-Type: application/json" \
   -d '{"deviceId": "my-device-001", "nickname": "夜行者"}'
@@ -35,9 +36,17 @@ curl -X POST http://localhost:8787/api/v1/auth/register \
     "userId": 1,
     "token": "1.xxxx.yyyy",
     "user": { "id": 1, "nickname": "夜行者", "createdAt": "2026-10-04T14:00:00.000Z" },
-    "deviceId": "my-device-001"
+    "deviceId": "my-device-001",
+    "deviceSecret": "……（仅此一次返回，妥善保存）"
   }
 }
+```
+
+```bash
+# 再次注册（如 token 丢失）：必须带回 deviceSecret
+curl -X POST http://localhost:8787/api/v1/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{"deviceId": "my-device-001", "deviceSecret": "……"}'
 ```
 
 建议：`TOKEN="1.xxxx.yyyy"`
@@ -49,6 +58,8 @@ curl http://localhost:8787/api/v1/me -H "Authorization: Bearer $TOKEN"
 curl -X POST http://localhost:8787/api/v1/auth/aid-mode \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"enabled": true}'
+# 解除嵌入预设绑定（恢复自有 Key / 互助池路由）
+curl -X POST http://localhost:8787/api/v1/auth/leave-embed -H "Authorization: Bearer $TOKEN"
 ```
 
 ## 2. 添加自有 API Key（"装子弹"）
@@ -84,6 +95,8 @@ curl -X POST http://localhost:8787/api/v1/keys/10/donate  -H "Authorization: Bea
 curl -X POST http://localhost:8787/api/v1/keys/10/withdraw -H "Authorization: Bearer $TOKEN" # 撤回
 curl -X DELETE http://localhost:8787/api/v1/keys/10 -H "Authorization: Bearer $TOKEN"        # 删除（池中需先撤回）
 ```
+
+> 捐赠要求该钥匙为**官方域名直连**（无自定义 baseUrl 或 baseUrl 即该 provider 官方地址）——防止受助者的对话被导向第三方中转服务器。
 
 ## 3. 互助池
 
@@ -167,6 +180,15 @@ curl "http://localhost:8787/api/v1/moods?limit=24" -H "Authorization: Bearer $TO
 curl "http://localhost:8787/api/v1/moods/logs?limit=50" -H "Authorization: Bearer $TOKEN"
 ```
 
+### 清空对话存档（"新的开始"）
+
+```bash
+curl -X DELETE http://localhost:8787/api/v1/chat/history -H "Authorization: Bearer $TOKEN"
+# → { "cleared": 42 }
+```
+
+清空该用户的全部 `chat_logs`（对话与心情轨迹随之清空）。身份、钥匙、互助状态不受影响。
+
 `emotion` 取值：`calm` / `joy` / `love` / `sad` / `anxious` / `angry` / `lonely` / `hopeful` / `tired`。
 
 ## 6. 语音合成（TTS）
@@ -226,8 +248,12 @@ curl http://localhost:8787/api/v1/embeds/emb_xxxx/config
 # 访客会话：deviceId 可由客户端生成（iframe 内 localStorage 按宿主站点天然分区）
 curl -X POST http://localhost:8787/api/v1/embeds/emb_xxxx/session \
   -H "Content-Type: application/json" -d '{"deviceId":"……"}'
-# → { token, user, greeting } ；后续对话走 /api/v1/chat（source 为 embed 或 mock）
+# → { token, user, greeting, deviceSecret } ；后续对话走 /api/v1/chat（source 为 embed 或 mock）
+# 与主站注册相同：老访客 deviceId 必须带回匹配的 deviceSecret，否则 401 DEVICE_AUTH_FAILED。
+# 预设过期/删除后，已绑定的访客会自动解绑并回退到正常路由（不再 503）。
 ```
+
+> 匿名临时预设（`/embeds/temp`）只允许官方域名直连的 provider，不接受自定义中转 baseUrl。
 
 ## 8. 健康检查
 
