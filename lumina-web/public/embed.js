@@ -63,8 +63,11 @@
     host.style.cssText =
       "position:fixed;bottom:16px;" + side + ":16px;z-index:2147483000;line-height:0;";
     var shadow = host.attachShadow({ mode: "open" });
-    shadow.innerHTML =
-      '<style>' +
+
+    // 样式是静态字符串，可安全用 textContent；label 来自 data-label，必须走 textContent，
+    // 绝不可拼进 innerHTML（宿主属性可控 = XSS 注入点）
+    var style = document.createElement("style");
+    style.textContent =
       '.lumi-btn{display:inline-flex;align-items:center;gap:7px;padding:9px 16px;border:1px solid rgba(255,255,255,.12);' +
       'border-radius:19px;background:#0f1218;cursor:pointer;font:500 13px/1 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;' +
       'color:rgba(255,255,255,.85);box-shadow:0 6px 22px rgba(0,0,0,.35);transition:transform .18s ease,box-shadow .18s ease;}' +
@@ -72,12 +75,23 @@
       '.lumi-dot{width:11px;height:11px;border-radius:50%;' +
       'background:radial-gradient(circle at 38% 32%,rgba(255,255,255,.95) 0%,#5ea3ba 42%,rgba(11,13,18,.9) 100%);' +
       'box-shadow:0 0 9px rgba(94,163,186,.85);animation:lumi-breathe 4.6s ease-in-out infinite;}' +
-      '@keyframes lumi-breathe{0%,100%{transform:scale(.9);opacity:.85}50%{transform:scale(1.12);opacity:1}}' +
-      "</style>" +
-      '<button class="lumi-btn" aria-label="和微光说说话"><span class="lumi-dot"></span><span>' +
-      attr("label", "微光") +
-      "</span></button>";
-    var badgeBtn = shadow.querySelector("button");
+      '@keyframes lumi-breathe{0%,100%{transform:scale(.9);opacity:.85}50%{transform:scale(1.12);opacity:1}}';
+
+    var badgeBtn = document.createElement("button");
+    badgeBtn.className = "lumi-btn";
+    badgeBtn.setAttribute("aria-label", "和微光说说话");
+
+    var dot = document.createElement("span");
+    dot.className = "lumi-dot";
+
+    var labelSpan = document.createElement("span");
+    labelSpan.textContent = attr("label", "微光");
+
+    badgeBtn.appendChild(dot);
+    badgeBtn.appendChild(labelSpan);
+    shadow.appendChild(style);
+    shadow.appendChild(badgeBtn);
+
     badgeBtn.addEventListener("click", function () {
       var w = 432;
       var h = 742;
@@ -107,7 +121,6 @@
 
   var iframe = document.createElement("iframe");
   iframe.title = "微光 Lumina";
-  iframe.setAttribute("allow", "microphone; clipboard-write");
   iframe.style.border = "0";
   iframe.style.position = "fixed";
   iframe.style.bottom = "16px";

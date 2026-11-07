@@ -102,20 +102,33 @@ function compile(gl: WebGLRenderingContext, type: number, src: string): WebGLSha
   gl.shaderSource(sh, src);
   gl.compileShader(sh);
   if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-    throw new Error(gl.getShaderInfoLog(sh) ?? "shader compile failed");
+    const log = gl.getShaderInfoLog(sh) ?? "shader compile failed";
+    gl.deleteShader(sh);
+    throw new Error(log);
   }
   return sh;
 }
+
+const UNIFORM_NAMES = [
+  "u_res", "u_time", "u_phase", "u_colA", "u_colB",
+  "u_turb", "u_bright", "u_swirl", "u_voice",
+];
 
 export type OrbState = "idle" | "listening" | "thinking" | "speaking";
 
 export class SoulOrb {
   private gl: WebGLRenderingContext | null = null;
   private prog: WebGLProgram | null = null;
+  private shaders: WebGLShader[] = [];
+  private buf: WebGLBuffer | null = null;
   private uniforms: Record<string, WebGLUniformLocation | null> = {};
+  private ro: ResizeObserver | null = null;
   private raf = 0;
   private last = 0;
   private phase = 0;
+  /** 尺寸脏标记：只在 ResizeObserver 通知后重新测量，避免每帧读 clientWidth 触发同步布局 */
+  private resizeDirty = true;
+  private contextLost = false;
 
   // 当前值与目标值（平滑滑移）
   private cur: Required<Omit<OrbParams, "css">> & { swirl: number; voice: number; wake: number } = {
@@ -139,39 +152,104 @@ export class SoulOrb {
     const gl = canvas.getContext("webgl", { alpha: true, antialias: true, premultipliedAlpha: true });
     if (!gl) return;
     this.gl = gl;
+    canvas.addEventListener("webglcontextlost", this.handleContextLost);
+    canvas.addEventListener("webglcontextrestored", this.handleContextRestored);
+    if (!this.build()) {
+      this.gl = null;
+      this.detach();
+      return;
+    }
+    this.ro = new ResizeObserver(() => {
+      this.resizeDirty = true;
+    });
+    this.ro.observe(canvas);
+  }
+
+  /** 编译着色器、建 program/buffer。初始化与上下文恢复共用。 */
+  private build(): boolean {
+    const gl = this.gl;
+    if (!gl) return false;
+    let vs: WebGLShader | null = null;
+    let fs: WebGLShader | null = null;
+    let prog: WebGLProgram | null = null;
     try {
-      const prog = gl.createProgram()!;
-      gl.attachShader(prog, compile(gl, gl.VERTEX_SHADER, VERT));
-      gl.attachShader(prog, compile(gl, gl.FRAGMENT_SHADER, FRAG));
+      vs = compile(gl, gl.VERTEX_SHADER, VERT);
+      fs = compile(gl, gl.FRAGMENT_SHADER, FRAG);
+      prog = gl.createProgram();
+      if (!prog) throw new Error("createProgram failed");
+      gl.attachShader(prog, vs);
+      gl.attachShader(prog, fs);
       gl.linkProgram(prog);
       if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
         throw new Error(gl.getProgramInfoLog(prog) ?? "link failed");
       }
-      this.prog = prog;
-      gl.useProgram(prog);
       const buf = gl.createBuffer();
+      if (!buf) throw new Error("createBuffer failed");
       gl.bindBuffer(gl.ARRAY_BUFFER, buf);
       gl.bufferData(
         gl.ARRAY_BUFFER,
         new Float32Array([-1, -1, 3, -1, -1, 3]),
         gl.STATIC_DRAW,
       );
+      gl.useProgram(prog);
       const loc = gl.getAttribLocation(prog, "a_pos");
       gl.enableVertexAttribArray(loc);
       gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-      for (const name of [
-        "u_res", "u_time", "u_phase", "u_colA", "u_colB",
-        "u_turb", "u_bright", "u_swirl", "u_voice",
-      ]) {
-        this.uniforms[name] = gl.getUniformLocation(prog, name);
+      const uniforms: Record<string, WebGLUniformLocation | null> = {};
+      for (const name of UNIFORM_NAMES) {
+        uniforms[name] = gl.getUniformLocation(prog, name);
       }
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+      this.prog = prog;
+      this.buf = buf;
+      this.shaders = [vs, fs];
+      this.uniforms = uniforms;
+      return true;
     } catch (e) {
       console.warn("[soul] WebGL 初始化失败，使用 CSS 回退", e);
-      this.gl = null;
+      if (prog) gl.deleteProgram(prog);
+      if (vs) gl.deleteShader(vs);
+      if (fs) gl.deleteShader(fs);
+      return false;
     }
   }
+
+  /** 释放 GL 对象（上下文已丢失时这些 delete 是安全的空操作）。 */
+  private release(): void {
+    const gl = this.gl;
+    if (gl) {
+      if (this.prog) gl.deleteProgram(this.prog);
+      for (const sh of this.shaders) gl.deleteShader(sh);
+      if (this.buf) gl.deleteBuffer(this.buf);
+    }
+    this.prog = null;
+    this.buf = null;
+    this.shaders = [];
+    this.uniforms = {};
+  }
+
+  private detach(): void {
+    this.canvas.removeEventListener("webglcontextlost", this.handleContextLost);
+    this.canvas.removeEventListener("webglcontextrestored", this.handleContextRestored);
+  }
+
+  private handleContextLost = (e: Event): void => {
+    // 必须 preventDefault，浏览器才会在资源恢复后派发 restored
+    e.preventDefault();
+    this.contextLost = true;
+    if (this.raf) cancelAnimationFrame(this.raf);
+    this.raf = 0;
+  };
+
+  private handleContextRestored = (): void => {
+    this.contextLost = false;
+    if (!this.gl) return;
+    this.release();
+    this.resizeDirty = true;
+    if (this.build()) this.start();
+  };
 
   get webgl(): boolean {
     return this.gl !== null;
@@ -191,9 +269,11 @@ export class SoulOrb {
   }
 
   start(): void {
-    if (this.raf) return;
+    if (!this.gl || this.contextLost || this.raf) return;
     this.last = performance.now();
     const loop = (t: number) => {
+      this.raf = 0;
+      if (!this.gl || this.contextLost) return;
       this.frame(t);
       this.raf = requestAnimationFrame(loop);
     };
@@ -203,12 +283,19 @@ export class SoulOrb {
   dispose(): void {
     if (this.raf) cancelAnimationFrame(this.raf);
     this.raf = 0;
+    this.ro?.disconnect();
+    this.ro = null;
+    this.detach();
+    this.release();
+    // 不主动调 WEBGL_lose_context：StrictMode 双挂载会复用同一个 canvas/context，
+    // 强制丢失会让第二次初始化直接失败、永久退化到 CSS 回退。删干净资源已足够。
+    this.gl = null;
   }
 
   private resize(): void {
     const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const w = Math.floor(this.canvas.clientWidth * dpr);
-    const h = Math.floor(this.canvas.clientHeight * dpr);
+    const w = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
+    const h = Math.max(1, Math.floor(this.canvas.clientHeight * dpr));
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
@@ -217,6 +304,9 @@ export class SoulOrb {
   }
 
   private frame(t: number): void {
+    const gl = this.gl;
+    if (!gl || !this.prog) return;
+
     const dt = Math.min(0.05, (t - this.last) / 1000);
     this.last = t;
 
@@ -259,15 +349,18 @@ export class SoulOrb {
     c.turb = lerp(c.turb, target.turb);
     c.bright = lerp(c.bright, target.bright);
     c.swirl = lerp(c.swirl, target.swirl);
-    c.voice += (0 - c.voice) * (1 - Math.exp(-dt * 3.2));
+    // 发声脉冲：target 指数衰减回 0，当前值向 target 平滑靠拢 → pulse 后 u_voice 短暂 >0
+    target.voice *= Math.exp(-dt * 6);
+    c.voice += (target.voice - c.voice) * (1 - Math.exp(-dt * 12));
     c.wake = lerp(c.wake, 1);
 
     // 呼吸相位积分（改频率时相位连续）
     this.phase += c.rate * dt * Math.PI * 2 * 0.18;
 
-    const gl = this.gl;
-    if (!gl || !this.prog) return;
-    this.resize();
+    if (this.resizeDirty) {
+      this.resize();
+      this.resizeDirty = false;
+    }
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.useProgram(this.prog);

@@ -4,6 +4,7 @@ import type { OrbState } from "../soul/orb.js";
 import ChatView from "../components/ChatView.js";
 import { api, store, type CareInfo, type ChatTurn, type Mood } from "../lib/api.js";
 import { speak, stopSpeaking, type SpeakHandle } from "../lib/speech.js";
+import { cssFor } from "../soul/palette.js";
 
 interface EmbedConfig {
   id: string;
@@ -54,9 +55,12 @@ export default function EmbedApp() {
         window.close();
         return;
       }
-      setOpen((prev) => (next ?? !prev));
+      const value = next ?? !open;
+      setOpen(value);
+      // 打开面板即视为已读
+      if (value) setUnread(false);
     },
-    [isPopup],
+    [isPopup, open],
   );
 
   // 展开/收起 → 通知宿主加载器调整 iframe 尺寸；收起时停掉朗读
@@ -100,7 +104,6 @@ export default function EmbedApp() {
         setTurns(logs.logs);
         const last = moods.moods.at(-1);
         if (last) setMood({ emotion: last.emotion, intensity: last.intensity });
-        if (logs.logs.length > 0) setUnread(true);
         setBooted(true);
       } catch (e) {
         setFailed(e instanceof Error ? e.message : "连接失败");
@@ -176,7 +179,8 @@ export default function EmbedApp() {
       }
       return ts;
     });
-    if (care) setStreamCare(null);
+    // 与主站对齐：无论是否带 care，流式卡都要清掉（卡片已落库随消息展示）
+    setStreamCare(null);
     if (!open) setUnread(true);
     if (store.autoRead) pendingAutoReadRef.current = finalText;
   }, [open]);
@@ -208,17 +212,17 @@ export default function EmbedApp() {
         <div
           className="absolute inset-4 rounded-full opacity-45"
           style={{
-            background: `radial-gradient(circle, ${mood ? moodColor(mood) : "#4d8fa8"} 0%, transparent 70%)`,
+            background: `radial-gradient(circle, ${cssFor(mood)} 0%, transparent 70%)`,
             filter: "blur(8px)",
           }}
         />
         <div
           className="relative h-[52px] w-[52px] rounded-full transition-transform duration-500 hover:scale-105"
           style={{
-            background: `radial-gradient(circle at 40% 36%, rgba(255,255,255,.9) 0%, ${
-              mood ? moodColor(mood) : "#4d8fa8"
-            } 38%, rgba(11,13,18,.95) 82%)`,
-            boxShadow: `0 0 26px ${mood ? moodColor(mood) : "#4d8fa8"}66`,
+            background: `radial-gradient(circle at 40% 36%, rgba(255,255,255,.9) 0%, ${cssFor(
+              mood,
+            )} 38%, rgba(11,13,18,.95) 82%)`,
+            boxShadow: `0 0 26px ${cssFor(mood)}66`,
             animation: "orb-breathe 5.2s ease-in-out infinite",
           }}
         />
@@ -292,19 +296,4 @@ export default function EmbedApp() {
       )}
     </div>
   );
-}
-
-function moodColor(m: Mood): string {
-  const map: Record<string, string> = {
-    calm: "#4d8fa8",
-    joy: "#e8a23c",
-    love: "#d96a8a",
-    sad: "#4a5a9c",
-    anxious: "#7b6bd9",
-    angry: "#cc4a33",
-    lonely: "#3a6a8a",
-    hopeful: "#58b89a",
-    tired: "#8a7a6a",
-  };
-  return map[m.emotion] ?? "#4d8fa8";
 }

@@ -6,8 +6,12 @@ import MoodStrip from "./components/MoodStrip.js";
 import Hotlines from "./components/Hotlines.js";
 import Onboarding from "./components/Onboarding.js";
 import Settings from "./components/Settings.js";
+import Toast from "./components/Toast.js";
+import ConfirmDialog from "./components/ConfirmDialog.js";
+import { IconGear, IconPhone, IconPlus } from "./components/icons.js";
 import {
   api,
+  isAuthError,
   store,
   type CareInfo,
   type ChatTurn,
@@ -19,9 +23,23 @@ interface MoodMark extends Mood {
   at: string;
 }
 
+/** 按当地时间打招呼——深夜不说"早上好"。 */
+function greeting(): string {
+  const h = new Date().getHours();
+  if (h < 5) return "夜还很深";
+  if (h < 11) return "早上好";
+  if (h < 14) return "中午好";
+  if (h < 18) return "下午好";
+  if (h < 23) return "晚上好";
+  return "夜安";
+}
+
 export default function App() {
-  const [booted, setBooted] = useState(false);
-  const [nickname, setNickname] = useState("");
+  // booting：有本地身份时先静默校验，避免"引导页闪一下又跳走"
+  const [phase, setPhase] = useState<"booting" | "ready" | "onboarding">(
+    store.token ? "booting" : "onboarding",
+  );
+  const [nickname, setNickname] = useState(store.nickname);
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [mood, setMood] = useState<Mood | null>(null);
   const [marks, setMarks] = useState<MoodMark[]>([]);
@@ -31,10 +49,14 @@ export default function App() {
   const [toast, setToast] = useState("");
   const [streamCare, setStreamCare] = useState<CareInfo | null>(null);
   const [speakingIndex, setSpeakingIndex] = useState<number | null>(null);
+  const [confirmNew, setConfirmNew] = useState(false);
+  const [clearing, setClearing] = useState(false);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const orbApiRef = useRef<{ pulse: () => void } | null>(null);
   const speechHandleRef = useRef<SpeakHandle | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioUrlRef = useRef<string | null>(null);
+  const ttsAbortRef = useRef<AbortController | null>(null);
   const pendingAutoReadRef = useRef<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -43,28 +65,63 @@ export default function App() {
     toastTimer.current = setTimeout(() => setToast(""), 4200);
   }, []);
 
+  useEffect(
+    () => () => {
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+    },
+    [],
+  );
+
   // ── 启动：校验本地 token，恢复会话与心情轨迹 ──
   useEffect(() => {
+    if (!store.token) return;
+    let alive = true;
+
+    // 兜底：网络极慢时不要让人盯着占位页，最多等 8 秒就先进界面
+    const slowTimer = setTimeout(() => {
+      if (!alive) return;
+      setPhase("ready");
+      showToast("连接有点慢，已先进入界面");
+    }, 8000);
+
     (async () => {
-      if (!store.token) return;
       try {
         const me = await api.me();
+        if (!alive) return;
         setNickname(me.user.nickname);
         const [logs, moods] = await Promise.all([api.logs(), api.moods()]);
+        if (!alive) return;
         setTurns(logs.logs);
         setMarks(moods.moods);
         const last = moods.moods.at(-1);
         if (last) setMood({ emotion: last.emotion, intensity: last.intensity });
-        setBooted(true);
-      } catch {
-        store.clear();
+        setPhase("ready");
+      } catch (e) {
+        if (!alive) return;
+        if (isAuthError(e)) {
+          // 只有身份失效才登出；网络错误保留 token，避免离线时把用户踢回引导页
+          store.clear();
+          setPhase("onboarding");
+        } else {
+          console.warn("[lumina] 启动校验失败，保留本地身份", e);
+          // 离线也要能进主界面（只是暂时没有历史）
+          setPhase("ready");
+          showToast("服务暂时不可达，稍后可刷新重试");
+        }
+      } finally {
+        clearTimeout(slowTimer);
       }
     })();
-  }, []);
+
+    return () => {
+      alive = false;
+      clearTimeout(slowTimer);
+    };
+  }, [showToast]);
 
   const onReady = useCallback((name: string) => {
     setNickname(name);
-    setBooted(true);
+    setPhase("ready");
   }, []);
 
   // ── 语音 ──
@@ -73,27 +130,65 @@ export default function App() {
     setOrbState((s) => (s === "speaking" ? "idle" : s));
   }, []);
 
+  /** 停掉当前服务端音频、回收 objectURL，并中止在途的 TTS 请求。 */
+  const stopAudio = useCallback(() => {
+    ttsAbortRef.current?.abort();
+    ttsAbortRef.current = null;
+    const audio = audioRef.current;
+    if (audio) {
+      audio.onended = null;
+      audio.onerror = null;
+      audio.pause();
+      audioRef.current = null;
+    }
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = null;
+    }
+  }, []);
+
   const startSpeak = useCallback(
     (text: string, index: number) => {
+      stopAudio();
       stopSpeaking();
       speechHandleRef.current?.stop();
-      audioRef.current?.pause();
       speechHandleRef.current = null;
-      audioRef.current = null;
       setSpeakingIndex(index);
       setOrbState("speaking");
 
       if (store.voiceMode === "server") {
+        const ac = new AbortController();
+        ttsAbortRef.current = ac;
         api
-          .tts(text)
+          .tts(text, { signal: ac.signal })
           .then((blob) => {
-            const audio = new Audio(URL.createObjectURL(blob));
+            // 已被新一次朗读 / 停止操作取消：丢弃过期响应，不播放
+            if (ac.signal.aborted) return;
+            ttsAbortRef.current = null;
+            const url = URL.createObjectURL(blob);
+            audioUrlRef.current = url;
+            const audio = new Audio(url);
             audioRef.current = audio;
-            audio.onended = settleSpeak;
-            audio.onerror = settleSpeak;
-            void audio.play().catch(settleSpeak);
+            let finished = false;
+            const finish = () => {
+              if (finished) return;
+              // 已被下一次朗读 / 停止接管：URL 与状态都已由 stopAudio 处理
+              if (audioRef.current !== audio) return;
+              finished = true;
+              audioRef.current = null;
+              if (audioUrlRef.current === url) {
+                URL.revokeObjectURL(url);
+                audioUrlRef.current = null;
+              }
+              settleSpeak();
+            };
+            audio.onended = finish;
+            audio.onerror = finish;
+            void audio.play().catch(finish);
           })
           .catch((e) => {
+            if (ac.signal.aborted) return;
+            ttsAbortRef.current = null;
             showToast(`${e instanceof Error ? e.message : "语音合成失败"}，改用浏览器语音`);
             speechHandleRef.current = speak(text, {
               voiceURI: store.voiceURI || undefined,
@@ -110,23 +205,27 @@ export default function App() {
         onEnd: settleSpeak,
       });
     },
-    [settleSpeak, showToast],
+    [settleSpeak, showToast, stopAudio],
   );
 
   const onSpeak = useCallback(
     (text: string, index: number | null) => {
       if (index === null) {
+        stopAudio();
         stopSpeaking();
         speechHandleRef.current?.stop();
-        audioRef.current?.pause();
+        speechHandleRef.current = null;
         setSpeakingIndex(null);
         setOrbState((s) => (s === "speaking" ? "idle" : s));
         return;
       }
       startSpeak(text, index);
     },
-    [startSpeak],
+    [startSpeak, stopAudio],
   );
+
+  // 卸载时回收音频 objectURL / 中止 TTS
+  useEffect(() => stopAudio, [stopAudio]);
 
   // 自动朗读：done 带回的文本与最新一条助手消息对上时才朗读，避免循环
   useEffect(() => {
@@ -170,21 +269,14 @@ export default function App() {
       setTurns((ts) => {
         const lastTs = ts.at(-1);
         if (lastTs?.role === "assistant") {
-          return [
-            ...ts.slice(0, -1),
-            { role: "assistant", content: finalText, care },
-          ];
+          return [...ts.slice(0, -1), { role: "assistant", content: finalText, care }];
         }
         return ts;
       });
-      if (care) {
-        // 卡片随消息落库展示；清掉流式态的卡避免重复
-        setStreamCare(null);
-        if (care.level === "urgent") {
-          setMood((m) => m ?? { emotion: "sad", intensity: 0.8 });
-        }
-      } else {
-        setStreamCare(null);
+      // 卡片随消息落库展示；清掉流式态的卡避免重复
+      setStreamCare(null);
+      if (care?.level === "urgent") {
+        setMood((m) => m ?? { emotion: "sad", intensity: 0.8 });
       }
       if (store.autoRead) {
         pendingAutoReadRef.current = finalText;
@@ -198,68 +290,85 @@ export default function App() {
 
   const onError = useCallback((msg: string) => showToast(msg), [showToast]);
 
-  const refreshPool = useCallback(() => {
+  const refreshMoods = useCallback(() => {
     api.moods().then((m) => setMarks(m.moods)).catch(() => {});
   }, []);
 
-  if (!booted) {
+  // ── 新的开始 ──
+  const startNewChat = useCallback(async () => {
+    setClearing(true);
+    try {
+      await api.clearLogs();
+      setTurns([]);
+      setMarks([]);
+      setStreamCare(null);
+      setConfirmNew(false);
+      stopAudio();
+      stopSpeaking();
+      setSpeakingIndex(null);
+      showToast("已经翻到新的一页。想说点什么都可以。");
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : "清空失败，稍后再试");
+    } finally {
+      setClearing(false);
+    }
+  }, [showToast, stopAudio]);
+
+  // ── 启动占位：不留白屏，也不闪引导页 ──
+  if (phase === "booting") {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-6">
+        <SoulSphere mood={null} state="idle" className="h-36 w-36" />
+        <p className="fadein text-[12px] tracking-[0.2em] text-white/35">正在点亮…</p>
+      </div>
+    );
+  }
+
+  if (phase === "onboarding") {
     return (
       <div className="relative h-full">
         <Onboarding onReady={onReady} />
-        {hotlinesOpen && <Hotlines onClose={() => setHotlinesOpen(false)} />}
       </div>
     );
   }
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="relative flex h-full flex-col">
       {/* 顶栏 */}
-      <header className="flex items-center justify-between px-5 pt-4">
-        <div className="flex items-baseline gap-2">
-          <span className="font-serif text-[15px] tracking-[0.2em] text-white/80">微光</span>
-          <span className="text-[10px] tracking-[0.3em] text-white/30">LUMINA</span>
-        </div>
-        <div className="flex items-center gap-1">
+      <header className="flex items-center justify-between px-4 pt-[calc(0.75rem+var(--safe-t))] sm:px-5">
+        <div className="flex min-w-0 items-baseline gap-2">
+          <span className="font-serif text-[15px] tracking-[0.2em] text-white/85">微光</span>
+          <span className="text-[9.5px] tracking-[0.3em] text-white/25">LUMINA</span>
           {nickname && (
-            <span className="mr-2 text-[12px] text-white/35">你好，{nickname}</span>
+            <span className="ml-1 hidden truncate text-[11.5px] text-white/35 sm:inline">
+              {greeting()}，{nickname}
+            </span>
           )}
-          <HeaderBtn
-            title="需要帮助"
-            onClick={() => setHotlinesOpen(true)}
-            icon={
-              <svg viewBox="0 0 24 24" className="h-[17px] w-[17px] fill-none stroke-current stroke-[1.6]">
-                <path
-                  d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.13.96.36 1.9.7 2.8a2 2 0 0 1-.45 2.1L8.1 9.9a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.45c.9.34 1.84.57 2.8.7a2 2 0 0 1 1.7 2.05z"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </svg>
-            }
-          />
-          <HeaderBtn
-            title="设置"
-            onClick={() => setSettingsOpen(true)}
-            icon={
-              <svg viewBox="0 0 24 24" className="h-[17px] w-[17px] fill-none stroke-current stroke-[1.6]">
-                <circle cx="12" cy="12" r="3.2" />
-                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-              </svg>
-            }
-          />
+        </div>
+        <div className="flex items-center gap-0.5">
+          <HeaderBtn label="新的开始" onClick={() => (turns.length ? setConfirmNew(true) : startNewChat())}>
+            <IconPlus className="h-[17px] w-[17px]" />
+          </HeaderBtn>
+          <HeaderBtn label="需要帮助" onClick={() => setHotlinesOpen(true)}>
+            <IconPhone className="h-[17px] w-[17px]" />
+          </HeaderBtn>
+          <HeaderBtn label="设置" onClick={() => setSettingsOpen(true)}>
+            <IconGear className="h-[17px] w-[17px]" />
+          </HeaderBtn>
         </div>
       </header>
 
       {/* 光球 + 心情条纹 */}
-      <div className="relative flex flex-col items-center pt-2 pb-3">
+      <div className="relative flex shrink-0 flex-col items-center pt-1 pb-2">
         <SoulSphere
           mood={mood}
           state={orbState}
-          className="h-44 w-44"
+          className="h-[clamp(6.5rem,18vh,11rem)] w-[clamp(6.5rem,18vh,11rem)]"
           exposeApi={(a) => {
             orbApiRef.current = a;
           }}
         />
-        <div className="mt-1">
+        <div className="mt-0.5">
           <MoodStrip moods={marks} />
         </div>
       </div>
@@ -279,39 +388,47 @@ export default function App() {
         onError={onError}
       />
 
-      {/* 悬浮提示 */}
-      {toast && (
-        <div className="pointer-events-none fixed bottom-28 left-1/2 z-30 -translate-x-1/2 rounded-full border border-white/10 bg-[#161a22]/95 px-5 py-2.5 text-[13px] text-white/80 shadow-xl fadein">
-          {toast}
-        </div>
-      )}
+      <Toast message={toast} onClose={() => setToast("")} />
 
       <Settings
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
-        onChanged={refreshPool}
+        onChanged={refreshMoods}
+        onToast={showToast}
       />
       {hotlinesOpen && <Hotlines onClose={() => setHotlinesOpen(false)} />}
+
+      <ConfirmDialog
+        open={confirmNew}
+        title="开始新的一页？"
+        body="这段对话的存档和心情轨迹会被清空，清空后无法恢复。你的钥匙和互助设置不受影响。"
+        confirmLabel="清空并重新开始"
+        tone="danger"
+        busy={clearing}
+        onConfirm={startNewChat}
+        onClose={() => setConfirmNew(false)}
+      />
     </div>
   );
 }
 
 function HeaderBtn({
-  title,
-  icon,
+  label,
+  children,
   onClick,
 }: {
-  title: string;
-  icon: React.ReactNode;
+  label: string;
+  children: React.ReactNode;
   onClick: () => void;
 }) {
   return (
     <button
-      title={title}
+      title={label}
+      aria-label={label}
       onClick={onClick}
-      className="grid h-9 w-9 place-items-center rounded-full text-white/45 transition hover:bg-white/8 hover:text-white/85"
+      className="grid h-10 w-10 place-items-center rounded-full text-white/45 transition hover:bg-white/8 hover:text-white/85 sm:h-9 sm:w-9"
     >
-      {icon}
+      {children}
     </button>
   );
 }

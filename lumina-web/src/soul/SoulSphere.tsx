@@ -25,9 +25,13 @@ export default function SoulSphere({ mood, state, className, exposeApi }: Props)
     if (!canvas) return;
     const orb = new SoulOrb(canvas);
     orbRef.current = orb;
-    if (!orb.webgl) setCssFallback(true);
-    orb.start();
-    exposeApi?.({ pulse: () => orb.pulse() });
+    if (!orb.webgl) {
+      // 无 WebGL：不要启动渲染循环（否则 RAF 空转），直接走 CSS 回退
+      setCssFallback(true);
+    } else {
+      orb.start();
+      exposeApi?.({ pulse: () => orb.pulse() });
+    }
     return () => {
       orb.dispose();
       orbRef.current = null;

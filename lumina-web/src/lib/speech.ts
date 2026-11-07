@@ -38,6 +38,12 @@ export interface SpeakOptions {
   onEnd?: () => void;
 }
 
+/**
+ * 活跃 utterance 的强引用：Chrome 偶发把仍在排队的 utterance 回收掉，
+ * 导致 onend 永不触发、播放状态卡死。说完/出错/手动停止后移除。
+ */
+const active = new Set<SpeechSynthesisUtterance>();
+
 export function speak(text: string, opts: SpeakOptions = {}): SpeakHandle {
   if (!speechSupported()) {
     opts.onEnd?.();
@@ -59,12 +65,24 @@ export function speak(text: string, opts: SpeakOptions = {}): SpeakHandle {
   u.rate = opts.rate ?? 0.95;
   u.pitch = 1.0;
   u.onboundary = () => opts.onBoundary?.();
-  u.onend = () => opts.onEnd?.();
-  u.onerror = () => opts.onEnd?.();
+  u.onend = () => {
+    active.delete(u);
+    opts.onEnd?.();
+  };
+  u.onerror = () => {
+    active.delete(u);
+    opts.onEnd?.();
+  };
+  active.add(u);
   synth.speak(u);
 
   return {
     stop: () => {
+      // 先摘回调再 cancel：cancel() 会同步派发 onend/onerror，否则 onEnd 会被调两次
+      u.onend = null;
+      u.onerror = null;
+      u.onboundary = null;
+      active.delete(u);
       synth.cancel();
       opts.onEnd?.();
     },
@@ -72,5 +90,7 @@ export function speak(text: string, opts: SpeakOptions = {}): SpeakHandle {
 }
 
 export function stopSpeaking(): void {
-  if (speechSupported()) window.speechSynthesis.cancel();
+  if (!speechSupported()) return;
+  window.speechSynthesis.cancel();
+  active.clear();
 }

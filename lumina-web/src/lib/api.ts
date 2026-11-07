@@ -76,57 +76,97 @@ export interface ChatTurn {
  */
 let NS = "lumina";
 
+/**
+ * localStorage 不可用（隐私模式 / 禁用存储 / 分区限制）时的会话级内存降级。
+ * 写入始终镜像到内存：某些浏览器 getItem 可用但 setItem 抛错，
+ * 只读 null 的话 deviceId 会每次访问都重新生成，身份彻底不稳定。
+ */
+const mem = new Map<string, string>();
+
+function readKey(key: string): string | null {
+  try {
+    const v = localStorage.getItem(key);
+    if (v !== null) return v;
+  } catch {
+    // 忽略：走内存降级
+  }
+  return mem.get(key) ?? null;
+}
+
+function writeKey(key: string, value: string | null): void {
+  if (value === null) mem.delete(key);
+  else mem.set(key, value);
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch {
+    // 忽略：仅内存保存（本会话有效）
+  }
+}
+
 export const store = {
   setNamespace(ns: string) {
     NS = ns ? `lumina.${encodeURIComponent(ns)}` : "lumina";
   },
   get token() {
-    return localStorage.getItem(`${NS}.token`) ?? "";
+    return readKey(`${NS}.token`) ?? "";
   },
   set token(v: string) {
-    v ? localStorage.setItem(`${NS}.token`, v) : localStorage.removeItem(`${NS}.token`);
+    writeKey(`${NS}.token`, v || null);
   },
   get deviceId() {
-    let id = localStorage.getItem(`${NS}.device`);
+    let id = readKey(`${NS}.device`);
     if (!id) {
       id = crypto.randomUUID();
-      localStorage.setItem(`${NS}.device`, id);
+      writeKey(`${NS}.device`, id);
     }
     return id;
   },
+  /** 设备凭证：同 deviceId 再次注册/建会话必须带回，服务端签发。 */
+  get deviceSecret() {
+    return readKey(`${NS}.deviceSecret`) ?? "";
+  },
+  set deviceSecret(v: string) {
+    writeKey(`${NS}.deviceSecret`, v || null);
+  },
+  /** 旧身份不可恢复时换一个新设备（deviceSecret 随之作废，需先清空）。 */
+  resetDevice() {
+    writeKey(`${NS}.device`, crypto.randomUUID());
+  },
   get nickname() {
-    return localStorage.getItem(`${NS}.nickname`) ?? "";
+    return readKey(`${NS}.nickname`) ?? "";
   },
   set nickname(v: string) {
-    localStorage.setItem(`${NS}.nickname`, v);
+    writeKey(`${NS}.nickname`, v || null);
   },
   get server() {
-    return localStorage.getItem("lumina.server") ?? "";
+    return readKey("lumina.server") ?? "";
   },
   set server(v: string) {
-    v ? localStorage.setItem("lumina.server", v) : localStorage.removeItem("lumina.server");
+    writeKey("lumina.server", v || null);
   },
   get autoRead() {
-    return localStorage.getItem(`${NS}.autoRead`) === "1";
+    return readKey(`${NS}.autoRead`) === "1";
   },
   set autoRead(v: boolean) {
-    localStorage.setItem(`${NS}.autoRead`, v ? "1" : "0");
+    writeKey(`${NS}.autoRead`, v ? "1" : "0");
   },
   get voiceMode(): "browser" | "server" {
-    return localStorage.getItem(`${NS}.voiceMode`) === "server" ? "server" : "browser";
+    return readKey(`${NS}.voiceMode`) === "server" ? "server" : "browser";
   },
   set voiceMode(v: "browser" | "server") {
-    localStorage.setItem(`${NS}.voiceMode`, v);
+    writeKey(`${NS}.voiceMode`, v);
   },
   get voiceURI() {
-    return localStorage.getItem(`${NS}.voiceURI`) ?? "";
+    return readKey(`${NS}.voiceURI`) ?? "";
   },
   set voiceURI(v: string) {
-    v ? localStorage.setItem(`${NS}.voiceURI`, v) : localStorage.removeItem(`${NS}.voiceURI`);
+    writeKey(`${NS}.voiceURI`, v || null);
   },
   clear() {
-    localStorage.removeItem(`${NS}.token`);
-    localStorage.removeItem(`${NS}.nickname`);
+    writeKey(`${NS}.token`, null);
+    writeKey(`${NS}.nickname`, null);
+    writeKey(`${NS}.deviceSecret`, null);
   },
 };
 
@@ -142,6 +182,14 @@ export class ApiError extends Error {
   ) {
     super(message);
   }
+}
+
+/** 身份类错误（token 失效 / 设备凭证不匹配）——只有这类才应清除本地身份。 */
+export function isAuthError(e: unknown): boolean {
+  return (
+    e instanceof ApiError &&
+    (e.status === 401 || e.code === "UNAUTHORIZED" || e.code === "DEVICE_AUTH_FAILED")
+  );
 }
 
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -165,13 +213,30 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 
 export const api = {
   async register(nickname: string): Promise<{ user: UserDto; token: string }> {
-    const d = await call<{ user: UserDto; token: string }>("POST", "/api/v1/auth/register", {
-      deviceId: store.deviceId,
-      nickname,
-    });
+    type Registered = { user: UserDto; token: string; deviceSecret?: string };
+    const attempt = async (deviceId: string): Promise<Registered> => {
+      const d = await call<Registered>("POST", "/api/v1/auth/register", {
+        deviceId,
+        nickname,
+        ...(store.deviceSecret ? { deviceSecret: store.deviceSecret } : {}),
+      });
+      if (d.deviceSecret) store.deviceSecret = d.deviceSecret;
+      return d;
+    };
+
+    let d: Registered;
+    try {
+      d = await attempt(store.deviceId);
+    } catch (e) {
+      // 设备凭证不可恢复：弃用旧身份，换新 deviceId 重注册一次（避免死循环只重试一次）
+      if (!(e instanceof ApiError) || e.code !== "DEVICE_AUTH_FAILED") throw e;
+      store.deviceSecret = "";
+      store.resetDevice();
+      d = await attempt(store.deviceId);
+    }
     store.token = d.token;
     store.nickname = d.user.nickname;
-    return d;
+    return { user: d.user, token: d.token };
   },
 
   async me(): Promise<{ user: UserDto; aidMode: boolean }> {
@@ -205,15 +270,23 @@ export const api = {
 
   logs: () => call<{ logs: ChatTurn[] }>("GET", "/api/v1/moods/logs?limit=50"),
 
+  /** 清空对话存档（"新的开始"）：身份、钥匙、互助状态都不受影响。 */
+  clearLogs: () => call<{ cleared: number }>("DELETE", "/api/v1/chat/history"),
+
   /** 服务端语音合成（需支持 TTS 的自有 Key，如硅基流动），返回音频 Blob。 */
-  tts: async (text: string, opts?: { voice?: string; model?: string }): Promise<Blob> => {
+  tts: async (
+    text: string,
+    opts: { voice?: string; model?: string; signal?: AbortSignal } = {},
+  ): Promise<Blob> => {
+    const { signal, ...payload } = opts;
     const res = await fetch(baseUrl() + "/api/v1/tts", {
       method: "POST",
       headers: {
         "content-type": "application/json",
         ...(store.token ? { authorization: `Bearer ${store.token}` } : {}),
       },
-      body: JSON.stringify({ text, ...opts }),
+      body: JSON.stringify({ text, ...payload }),
+      signal,
     });
     if (!res.ok) {
       const data = (await res.json().catch(() => null)) as { message?: string } | null;
@@ -233,15 +306,42 @@ export const api = {
       greeting: string;
     }>(`/api/v1/embeds/${encodeURIComponent(id)}/config`),
 
-  /** 访客会话：匿名注册并绑定嵌入预设。 */
-  embedSession: (id: string, deviceId: string) =>
-    callPublic<{
+  /** 访客会话：匿名注册并绑定嵌入预设（设备凭证制）。 */
+  async embedSession(id: string, deviceId: string): Promise<{
+    deviceId: string;
+    token: string;
+    deviceSecret?: string;
+    user: { id: number; nickname: string };
+    providerLabel: string;
+    greeting: string;
+  }> {
+    type Session = {
       deviceId: string;
       token: string;
+      deviceSecret?: string;
       user: { id: number; nickname: string };
       providerLabel: string;
       greeting: string;
-    }>(`/api/v1/embeds/${encodeURIComponent(id)}/session`, { deviceId }),
+    };
+    const attempt = (dev: string) =>
+      callPublic<Session>(`/api/v1/embeds/${encodeURIComponent(id)}/session`, {
+        deviceId: dev,
+        ...(store.deviceSecret ? { deviceSecret: store.deviceSecret } : {}),
+      });
+
+    let s: Session;
+    try {
+      s = await attempt(deviceId);
+    } catch (e) {
+      // 老访客的设备凭证失效：换新设备重试一次
+      if (!(e instanceof ApiError) || e.code !== "DEVICE_AUTH_FAILED") throw e;
+      store.deviceSecret = "";
+      store.resetDevice();
+      s = await attempt(store.deviceId);
+    }
+    if (s.deviceSecret) store.deviceSecret = s.deviceSecret;
+    return s;
+  },
 };
 
 /** 无鉴权的公开接口（嵌入组件用）。 */
