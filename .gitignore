@@ -12,3 +12,6 @@ data/
 .mimosa/
 .workbuddy/
 lumina-api/web-dist/
+.dev.vars
+.dev.vars*
+.wrangler/

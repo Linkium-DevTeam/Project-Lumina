@@ -26,8 +26,7 @@
     {
       "binding": "DB",
       "database_name": "lumina",
-      // 执行 `wrangler d1 create lumina` 后替换成真实 id
-      "database_id": "00000000-0000-0000-0000-000000000000"
+      "database_id": "46a5d2ee-dc13-4e6b-9423-87b4d9c08fb7"
     }
   ]
 }
