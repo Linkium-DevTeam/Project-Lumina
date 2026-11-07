@@ -35,7 +35,12 @@ export default function EmbedApp() {
   const [booted, setBooted] = useState(false);
   const [failed, setFailed] = useState("");
   const [preset, setPreset] = useState<EmbedConfig | null>(null);
-  const [open, setOpen] = useState(() => queryParams().isPopup); // popup 直接满窗展开
+  // popup 直接满窗展开；没有 origin 说明不在 loader 的 iframe 里（直接访问 /embed.html），
+  // 也默认展开——否则直接访客看到的是一整页黑底加一颗小球，会以为页面坏了。
+  const [open, setOpen] = useState(() => {
+    const { origin, isPopup } = queryParams();
+    return isPopup || !origin;
+  });
   const [unread, setUnread] = useState(false);
   const isPopup = queryParams().isPopup;
 
