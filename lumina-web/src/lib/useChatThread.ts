@@ -102,6 +102,7 @@ export function useChatThread(options: ChatThreadOptions = {}) {
       const browserSpeak = () => {
         speakHandleRef.current = speak(text, {
           voiceURI: store.voiceURI || undefined,
+          rate: store.voiceRate,
           onBoundary: () => optsRef.current.onSpeakBoundary?.(),
           onEnd: settleSpeak,
         });
@@ -198,7 +199,7 @@ export function useChatThread(options: ChatThreadOptions = {}) {
     setTurns((ts) => {
       const lastTs = ts.at(-1);
       if (lastTs?.role === "assistant") {
-        return [...ts.slice(0, -1), { ...lastTs, content: full }];
+        return ts.with(-1, { ...lastTs, content: full });
       }
       return [...ts, { role: "assistant", content: full }];
     });
@@ -221,7 +222,7 @@ export function useChatThread(options: ChatThreadOptions = {}) {
       setTurns((ts) => {
         const lastTs = ts.at(-1);
         if (lastTs?.role === "assistant") {
-          return [...ts.slice(0, -1), { role: "assistant", content: finalText, care: c, usage }];
+          return ts.with(-1, { role: "assistant", content: finalText, care: c, usage });
         }
         return ts;
       });

@@ -13,7 +13,7 @@ interface Props {
 
 /**
  * 灵魂光球：WebGL 渲染，情绪驱动色温与律动。
- * 无 WebGL 环境时以 CSS 渐变球回退（保持呼吸动画）。
+ * 无 WebGL 环境时以 CSS 渐变球回退（呼吸动画定义于样式表并响应减动效偏好）。
  */
 export default function SoulSphere({ mood, state, className, exposeApi }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -51,7 +51,7 @@ export default function SoulSphere({ mood, state, className, exposeApi }: Props)
   const aura = useMemo(() => cssFor(mood), [mood]);
 
   return (
-    <div className={`relative ${className ?? ""}`} aria-hidden>
+    <div className={`relative ${className ?? ""}`} aria-hidden="true">
       {/* 背景氤氲：情绪色温的环境光 */}
       <div
         className="aura absolute inset-8 rounded-full opacity-25"
@@ -66,10 +66,8 @@ export default function SoulSphere({ mood, state, className, exposeApi }: Props)
             className="soul-fallback h-[46%] w-[46%] rounded-full"
             style={{
               background: `radial-gradient(circle at 42% 38%, rgba(255,255,255,.85) 0%, ${aura} 34%, transparent 78%)`,
-              animation: "breathe 5.2s ease-in-out infinite",
             }}
           />
-          <style>{`@keyframes breathe { 0%,100% { transform: scale(.94); opacity:.8 } 50% { transform: scale(1.05); opacity:1 } }`}</style>
         </div>
       ) : (
         <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" />

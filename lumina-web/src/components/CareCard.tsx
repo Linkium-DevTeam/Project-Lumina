@@ -21,6 +21,7 @@ export default function CareCard({ care, onContinue }: { care: CareInfo; onConti
     >
       <div className="flex items-center gap-2">
         <span
+          aria-hidden="true"
           className={`inline-block h-2 w-2 rounded-full ${
             urgent ? "bg-amber-300 shadow-[0_0_10px_rgba(232,162,60,0.9)]" : "bg-teal-300/80"
           }`}
@@ -30,45 +31,47 @@ export default function CareCard({ care, onContinue }: { care: CareInfo; onConti
         </h3>
       </div>
 
-      <p className="mt-2.5 text-[13px] leading-6 text-white/60">
+      <p className="pretty-text mt-2.5 text-[13px] leading-6 text-white/60">
         {urgent
           ? "你刚才说的那些话，我认真收下了。但这一刻，我更希望你身边有血肉之躯的声音——下面这些电话背后是真实的人，24小时都在，打过去不欠任何人。"
           : "有些夜晚确实很长。这几通电话背后是真实的人，想说话的时候随时都在——不打也可以，我还在这儿。"}
       </p>
 
-      <div className="mt-4 flex flex-col gap-2">
+      <ul className="mt-4 flex flex-col gap-2" role="list">
         {hotlines.map((h) => (
-          <a
-            key={h.phone}
-            href={`tel:${h.phone}`}
-            className={`group flex items-center justify-between rounded-2xl border px-4 py-3 transition ${
-              urgent
-                ? "border-amber-200/20 bg-white/[0.04] hover:bg-white/[0.09]"
-                : "border-white/8 bg-white/[0.02] hover:bg-white/[0.06]"
-            }`}
-          >
-            <span className="min-w-0">
-              <span className="block truncate text-[13.5px] text-white/85">{h.name}</span>
-              <span className="block text-[11px] text-white/35">{h.note}</span>
-            </span>
-            <span
-              className={`shrink-0 rounded-full px-3.5 py-1.5 text-[12px] font-medium transition ${
+          <li key={h.phone}>
+            <a
+              href={`tel:${h.phone}`}
+              className={`group flex items-center justify-between rounded-2xl border px-4 py-3 transition ${
                 urgent
-                  ? "bg-amber-200/90 text-[#1a1206] group-hover:bg-amber-200"
-                  : "bg-teal-200/80 text-[#06131a] group-hover:bg-teal-200"
+                  ? "border-amber-200/20 bg-white/[0.04] hover:bg-white/[0.09]"
+                  : "border-white/8 bg-white/[0.02] hover:bg-white/[0.06]"
               }`}
             >
-              拨打 {h.phone}
-            </span>
-          </a>
+              <span className="min-w-0">
+                <span className="block truncate text-[13.5px] text-white/85">{h.name}</span>
+                <span className="block text-[11px] text-white/35">{h.note}</span>
+              </span>
+              <span
+                className={`shrink-0 rounded-full px-3.5 py-1.5 text-[12px] font-medium transition ${
+                  urgent
+                    ? "bg-amber-200/90 text-[#1a1206] group-hover:bg-amber-200"
+                    : "bg-teal-200/80 text-[#06131a] group-hover:bg-teal-200"
+                }`}
+              >
+                拨打 {h.phone}
+              </span>
+            </a>
+          </li>
         ))}
-      </div>
+      </ul>
 
-      <div className="mt-3.5 flex items-center justify-between">
+      <div className="mt-3.5 flex items-center justify-between gap-2">
         <p className="text-[11px] text-white/30">
           紧急情况请直接拨打 120 或 110。微光不能替代专业帮助。
         </p>
         <button
+          type="button"
           onClick={onContinue}
           className="shrink-0 rounded-full border border-white/12 px-3.5 py-1.5 text-[11.5px] text-white/60 transition hover:bg-white/10"
         >

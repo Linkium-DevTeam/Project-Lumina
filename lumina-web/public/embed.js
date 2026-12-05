@@ -76,14 +76,17 @@
     style.textContent =
       '.lumi-btn{display:inline-flex;align-items:center;gap:7px;padding:9px 16px;border:1px solid rgba(255,255,255,.12);' +
       'border-radius:19px;background:#0f1218;cursor:pointer;font:500 13px/1 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;' +
-      'color:rgba(255,255,255,.85);box-shadow:0 6px 22px rgba(0,0,0,.35);transition:transform .18s ease,box-shadow .18s ease;}' +
-      '.lumi-btn:hover{transform:translateY(-2px);box-shadow:0 10px 30px rgba(78,143,168,.45);}' +
+      'color:rgba(255,255,255,.85);box-shadow:0 6px 22px rgba(0,0,0,.35);}' +
+      '.lumi-btn:hover{box-shadow:0 10px 30px rgba(78,143,168,.45);}' +
       '.lumi-btn:focus-visible{outline:2px solid #5ea3ba;outline-offset:3px;}' +
       '.lumi-dot{width:11px;height:11px;border-radius:50%;' +
       'background:radial-gradient(circle at 38% 32%,rgba(255,255,255,.95) 0%,#5ea3ba 42%,rgba(11,13,18,.9) 100%);' +
-      'box-shadow:0 0 9px rgba(94,163,186,.85);animation:lumi-breathe 4.6s ease-in-out infinite;}' +
-      '@keyframes lumi-breathe{0%,100%{transform:scale(.9);opacity:.85}50%{transform:scale(1.12);opacity:1}}' +
-      '@media (prefers-reduced-motion: reduce){.lumi-dot{animation:none}.lumi-btn{transition:none}}';
+      'box-shadow:0 0 9px rgba(94,163,186,.85);}' +
+      '@keyframes lumi-breathe{0%,100%{scale:.9;opacity:.85}50%{scale:1.12;opacity:1}}' +
+      '@media (prefers-reduced-motion: no-preference){' +
+      '.lumi-btn{transition:translate .18s ease,box-shadow .18s ease;}' +
+      '.lumi-btn:hover{translate:0 -2px;}' +
+      '.lumi-dot{animation:lumi-breathe 4.6s ease-in-out infinite;}}';
 
     var badgeBtn = document.createElement("button");
     badgeBtn.className = "lumi-btn";
@@ -93,6 +96,7 @@
 
     var dot = document.createElement("span");
     dot.className = "lumi-dot";
+    dot.setAttribute("aria-hidden", "true");
 
     var labelSpan = document.createElement("span");
     labelSpan.textContent = attr("label", "微光");
@@ -137,8 +141,7 @@
   style2.textContent =
     "@keyframes lumi-frame-pulse{0%,100%{box-shadow:0 10px 34px rgba(0,0,0,.4)}" +
     "50%{box-shadow:0 10px 34px rgba(0,0,0,.4),0 0 0 5px rgba(94,163,186,.10)}}" +
-    ".lumi-frame-loading{animation:lumi-frame-pulse 2.2s ease-in-out infinite}" +
-    "@media (prefers-reduced-motion: reduce){.lumi-frame-loading{animation:none}}";
+    "@media (prefers-reduced-motion: no-preference){.lumi-frame-loading{animation:lumi-frame-pulse 2.2s ease-in-out infinite}}";
   document.head.appendChild(style2);
 
   var iframe = document.createElement("iframe");
@@ -200,9 +203,30 @@
   }
   apply(false);
 
+  /** 校验 postMessage 发送方与 server 同源（优先 Origin API，降级到 URL 解析并拒绝 "null"）。 */
+  function isTrustedServerMessage(ev) {
+    try {
+      if ("Origin" in globalThis && typeof globalThis.Origin.from === "function") {
+        var senderOrigin;
+        try {
+          senderOrigin = globalThis.Origin.from(ev);
+        } catch (_e) {
+          senderOrigin = globalThis.Origin.from(ev.origin);
+        }
+        return senderOrigin.isSameOrigin(globalThis.Origin.from(server));
+      }
+      var candidateUrl = new URL(ev.origin);
+      var trustedUrl = new URL(server);
+      return candidateUrl.origin !== "null" && candidateUrl.origin === trustedUrl.origin;
+    } catch (_e) {
+      return false;
+    }
+  }
+
   window.addEventListener("message", function (ev) {
-    // 只接受自家 iframe 发来的消息（比 origin 比对更精确，避免大小写/尾斜杠差异）
+    // 同时校验窗口引用与同源身份（避免仅靠字符串比较或误放行不透明 "null" 源）
     if (ev.source !== iframe.contentWindow) return;
+    if (!isTrustedServerMessage(ev)) return;
     var data = ev.data || {};
     if (data.type === "lumina:resize") apply(!!data.open);
   });

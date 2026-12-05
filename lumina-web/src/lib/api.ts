@@ -171,6 +171,14 @@ export const store = {
   set voiceURI(v: string) {
     writeKey(`${NS}.voiceURI`, v || null);
   },
+  get voiceRate(): number {
+    const raw = Number(readKey(`${NS}.voiceRate`));
+    return Number.isFinite(raw) && raw >= 0.7 && raw <= 1.4 ? raw : 0.95;
+  },
+  set voiceRate(v: number) {
+    const clamped = Math.min(1.4, Math.max(0.7, Math.round(v * 20) / 20));
+    writeKey(`${NS}.voiceRate`, String(clamped));
+  },
   clear() {
     writeKey(`${NS}.token`, null);
     writeKey(`${NS}.nickname`, null);
@@ -187,8 +195,9 @@ export class ApiError extends Error {
     public code: string,
     message: string,
     public status: number,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
   }
 }
 
@@ -200,15 +209,28 @@ export function isAuthError(e: unknown): boolean {
   );
 }
 
-async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const res = await fetch(baseUrl() + path, {
+export interface CallOptions {
+  signal?: AbortSignal;
+  priority?: "high" | "low" | "auto";
+}
+
+async function call<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  opts?: CallOptions,
+): Promise<T> {
+  const init: RequestInit & { priority?: string } = {
     method,
     headers: {
       "content-type": "application/json",
       ...(store.token ? { authorization: `Bearer ${store.token}` } : {}),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
-  });
+    signal: opts?.signal,
+  };
+  if (opts?.priority) init.priority = opts.priority;
+  const res = await fetch(baseUrl() + path, init);
   const data = (await res.json().catch(() => null)) as
     | { success: boolean; code: string; message: string | null; data: T }
     | null;
@@ -247,8 +269,8 @@ export const api = {
     return { user: d.user, token: d.token };
   },
 
-  async me(): Promise<{ user: UserDto; aidMode: boolean }> {
-    return call("GET", "/api/v1/me");
+  async me(opts?: CallOptions): Promise<{ user: UserDto; aidMode: boolean }> {
+    return call("GET", "/api/v1/me", undefined, opts);
   },
 
   async setAidMode(enabled: boolean): Promise<void> {
@@ -273,10 +295,11 @@ export const api = {
 
   poolStatus: () => call<PoolStatusDto>("GET", "/api/v1/pool"),
 
-  moods: () =>
-    call<{ moods: Array<Mood & { at: string }> }>("GET", "/api/v1/moods?limit=24"),
+  moods: (opts?: CallOptions) =>
+    call<{ moods: Array<Mood & { at: string }> }>("GET", "/api/v1/moods?limit=24", undefined, opts),
 
-  logs: () => call<{ logs: ChatTurn[] }>("GET", "/api/v1/moods/logs?limit=50"),
+  logs: (opts?: CallOptions) =>
+    call<{ logs: ChatTurn[] }>("GET", "/api/v1/moods/logs?limit=50", undefined, opts),
 
   /** 清空对话存档（"新的开始"）：身份、钥匙、互助状态都不受影响。 */
   clearLogs: () => call<{ cleared: number }>("DELETE", "/api/v1/chat/history"),
@@ -406,7 +429,7 @@ export async function chatStream(
     });
   } catch (e) {
     if ((e as Error).name === "AbortError") return;
-    handlers.onError?.(new ApiError("NETWORK", "连不上服务器", 0));
+    handlers.onError?.(new ApiError("NETWORK", "连不上服务器", 0, { cause: e }));
     return;
   }
 
@@ -463,10 +486,7 @@ export async function chatStream(
     }
   };
 
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
+  const processBuffer = (flushAll = false) => {
     let sep: number;
     while ((sep = buf.indexOf("\n\n")) >= 0) {
       const block = buf.slice(0, sep);
@@ -479,5 +499,25 @@ export async function chatStream(
       }
       if (event && data) handle(event, data);
     }
+    if (flushAll && buf.trim()) {
+      let event = "";
+      let data = "";
+      for (const line of buf.split("\n")) {
+        if (line.startsWith("event:")) event = line.slice(6).trim();
+        else if (line.startsWith("data:")) data += line.slice(5).trim();
+      }
+      buf = "";
+      if (event && data) handle(event, data);
+    }
+  };
+
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    processBuffer(false);
   }
+  // 刷新跨 chunk 的尾部 UTF-8 字节并处理残留事件块
+  buf += decoder.decode();
+  processBuffer(true);
 }

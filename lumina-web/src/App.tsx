@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import SoulSphere from "./soul/SoulSphere.js";
 import ChatView from "./components/ChatView.js";
 import MoodStrip from "./components/MoodStrip.js";
@@ -30,24 +31,42 @@ export default function App() {
   const [nickname, setNickname] = useState(store.nickname);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [hotlinesOpen, setHotlinesOpen] = useState(false);
-  const [toast, setToast] = useState("");
+  const [toast, setToast] = useState<{ msg: string; seq: number }>({ msg: "", seq: 0 });
   const [confirmNew, setConfirmNew] = useState(false);
   const [clearing, setClearing] = useState(false);
-  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const orbApiRef = useRef<{ pulse: () => void } | null>(null);
+  const mainRef = useRef<HTMLElement>(null);
+  const settingsId = useId();
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    if (toastTimer.current) clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast(""), 4200);
+  const transitionPhase = useCallback((nextPhase: "booting" | "ready" | "onboarding") => {
+    const doc = document as Document & {
+      startViewTransition?: (cb: () => void) => { finished: Promise<void> };
+    };
+    const focusReadyMain = () => {
+      if (nextPhase === "ready") {
+        mainRef.current?.focus({ preventScroll: true });
+      }
+    };
+    if (!doc.startViewTransition) {
+      setPhase(nextPhase);
+      if (nextPhase === "ready") {
+        requestAnimationFrame(focusReadyMain);
+      }
+      return;
+    }
+    const transition = doc.startViewTransition(() => {
+      flushSync(() => setPhase(nextPhase));
+    });
+    void transition.finished.finally(focusReadyMain);
   }, []);
 
-  useEffect(
-    () => () => {
-      if (toastTimer.current) clearTimeout(toastTimer.current);
-    },
-    [],
-  );
+  const showToast = useCallback((msg: string) => {
+    setToast((prev) => ({ msg, seq: prev.seq + 1 }));
+  }, []);
+
+  const clearToast = useCallback(() => {
+    setToast((prev) => ({ msg: "", seq: prev.seq }));
+  }, []);
 
   // 对话状态机与语音（与嵌入件共用同一份实现，差异只在 options）
   const {
@@ -75,36 +94,44 @@ export default function App() {
   useEffect(() => {
     if (!store.token) return;
     let alive = true;
+    const ac = new AbortController();
+    const signal =
+      "timeout" in AbortSignal && "any" in AbortSignal
+        ? AbortSignal.any([ac.signal, AbortSignal.timeout(10_000)])
+        : ac.signal;
 
     // 兜底：网络极慢时不要让人盯着占位页，最多等 8 秒就先进界面
     const slowTimer = setTimeout(() => {
       if (!alive) return;
-      setPhase("ready");
+      transitionPhase("ready");
       showToast("连接有点慢，已先进入界面");
     }, 8000);
 
     (async () => {
       try {
-        const me = await api.me();
+        const me = await api.me({ signal });
         if (!alive) return;
         setNickname(me.user.nickname);
-        const [logs, moods] = await Promise.all([api.logs(), api.moods()]);
+        const [logs, moods] = await Promise.all([api.logs({ signal }), api.moods({ signal })]);
         if (!alive) return;
         setTurns(logs.logs);
         setMarks(moods.moods);
         const last = moods.moods.at(-1);
         if (last) setMood({ emotion: last.emotion, intensity: last.intensity });
-        setPhase("ready");
+        transitionPhase("ready");
       } catch (e) {
         if (!alive) return;
         if (isAuthError(e)) {
           // 只有身份失效才登出；网络错误保留 token，避免离线时把用户踢回引导页
           store.clear();
-          setPhase("onboarding");
+          transitionPhase("onboarding");
+        } else if (e instanceof DOMException && e.name === "TimeoutError") {
+          transitionPhase("ready");
+          showToast("连接超时，已先进入界面");
         } else {
           console.warn("[lumina] 启动校验失败，保留本地身份", e);
           // 离线也要能进主界面（只是暂时没有历史）
-          setPhase("ready");
+          transitionPhase("ready");
           showToast("服务暂时不可达，稍后可刷新重试");
         }
       } finally {
@@ -114,17 +141,21 @@ export default function App() {
 
     return () => {
       alive = false;
+      ac.abort();
       clearTimeout(slowTimer);
     };
-  }, [showToast, setTurns, setMarks, setMood]);
+  }, [showToast, setTurns, setMarks, setMood, transitionPhase]);
 
-  const onReady = useCallback((name: string) => {
-    setNickname(name);
-    setPhase("ready");
-  }, []);
+  const onReady = useCallback(
+    (name: string) => {
+      setNickname(name);
+      transitionPhase("ready");
+    },
+    [transitionPhase],
+  );
 
   const refreshMoods = useCallback(() => {
-    api.moods().then((m) => setMarks(m.moods)).catch(() => {});
+    api.moods({ priority: "low" }).then((m) => setMarks(m.moods)).catch(() => {});
   }, [setMarks]);
 
   // ── 新的开始 ──
@@ -146,10 +177,13 @@ export default function App() {
   // ── 启动占位：不留白屏，也不闪引导页 ──
   if (phase === "booting") {
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-6">
+      <main className="flex h-full flex-col items-center justify-center gap-6">
+        <h1 className="sr-only">微光 Lumina</h1>
         <SoulSphere mood={null} state="idle" className="h-36 w-36" />
-        <p className="fadein text-[12px] tracking-[0.2em] text-white/35">正在点亮…</p>
-      </div>
+        <p role="status" className="fadein text-[12px] tracking-[0.2em] text-white/35">
+          正在点亮…
+        </p>
+      </main>
     );
   }
 
@@ -161,13 +195,19 @@ export default function App() {
     );
   }
 
+  const anyModalOpen = settingsOpen || hotlinesOpen || confirmNew;
+
   return (
     <div className="relative flex h-full flex-col">
       {/* 顶栏 */}
-      <header className="flex items-center justify-between px-4 pt-[calc(0.75rem+var(--safe-t))] sm:px-5">
+      <header className="flex items-center justify-between pl-[max(1rem,var(--safe-l))] pr-[max(1rem,var(--safe-r))] pt-[calc(0.75rem+var(--safe-t))] sm:pl-[max(1.25rem,var(--safe-l))] sm:pr-[max(1.25rem,var(--safe-r))]">
         <div className="flex min-w-0 items-baseline gap-2">
-          <span className="font-serif text-[15px] tracking-[0.2em] text-white/85">微光</span>
-          <span className="text-[9.5px] tracking-[0.3em] text-white/25">LUMINA</span>
+          <h1 className="flex items-baseline gap-2">
+            <span className="font-serif text-[15px] tracking-[0.2em] text-white/85">微光</span>
+            <span lang="en" className="text-[9.5px] tracking-[0.3em] text-white/25">
+              LUMINA
+            </span>
+          </h1>
           {nickname && (
             <span className="ml-1 hidden truncate text-[11.5px] text-white/35 sm:inline">
               {greeting()}，{nickname}
@@ -175,59 +215,70 @@ export default function App() {
           )}
         </div>
         <div className="flex items-center gap-0.5">
-          <HeaderBtn label="新的开始" onClick={() => (turns.length ? setConfirmNew(true) : startNewChat())}>
+          <HeaderBtn label="新的开始" onClick={() => (turns.length ? setConfirmNew(true) : void startNewChat())}>
             <IconPlus className="h-[17px] w-[17px]" />
           </HeaderBtn>
           <HeaderBtn label="需要帮助" onClick={() => setHotlinesOpen(true)}>
             <IconPhone className="h-[17px] w-[17px]" />
           </HeaderBtn>
-          <HeaderBtn label="设置" onClick={() => setSettingsOpen(true)}>
+          <HeaderBtn
+            label="设置"
+            ariaExpanded={settingsOpen}
+            ariaControls={settingsId}
+            onClick={() => setSettingsOpen(true)}
+          >
             <IconGear className="h-[17px] w-[17px]" />
           </HeaderBtn>
         </div>
       </header>
 
-      {/* 光球 + 心情条纹 */}
-      <div className="relative flex shrink-0 flex-col items-center pt-1 pb-2">
-        <SoulSphere
-          mood={mood}
-          state={orbState}
-          className="h-[clamp(6.5rem,18vh,11rem)] w-[clamp(6.5rem,18vh,11rem)]"
-          exposeApi={(a) => {
-            orbApiRef.current = a;
-          }}
-        />
-        <div className="mt-0.5">
-          <MoodStrip moods={marks} />
+      {/* 主体：光球 + 心情条纹 + 对话 */}
+      <main ref={mainRef} tabIndex={-1} className="flex min-h-0 flex-1 flex-col outline-none">
+        <div className="relative flex shrink-0 flex-col items-center pt-1 pb-2">
+          <SoulSphere
+            mood={mood}
+            state={orbState}
+            className={`transition-[width,height] duration-500 ease-out ${
+              turns.length > 0
+                ? "h-[clamp(5rem,13.5vh,8.25rem)] w-[clamp(5rem,13.5vh,8.25rem)]"
+                : "h-[clamp(6.8rem,19vh,11rem)] w-[clamp(6.8rem,19vh,11rem)]"
+            }`}
+            exposeApi={(a) => {
+              orbApiRef.current = a;
+            }}
+          />
+          <div className="mt-0.5">
+            <MoodStrip moods={marks} />
+          </div>
         </div>
-      </div>
 
-      {/* 对话 */}
-      <ChatView
-        turns={turns}
-        care={care}
-        speakingIndex={speakingIndex}
-        onSpeak={handlers.onSpeak}
-        onUserTurn={handlers.onUserTurn}
-        onAssistantDelta={handlers.onAssistantDelta}
-        onAssistantMood={handlers.onAssistantMood}
-        onAssistantCare={handlers.onAssistantCare}
-        onAssistantDone={handlers.onAssistantDone}
-        onRegenerateStart={handlers.onRegenerateStart}
-        onEditLastUser={handlers.onEditLastUser}
-        onStateChange={handlers.onStateChange}
-        onError={handlers.onError}
-      />
+        <ChatView
+          turns={turns}
+          care={care}
+          speakingIndex={speakingIndex}
+          onSpeak={handlers.onSpeak}
+          onUserTurn={handlers.onUserTurn}
+          onAssistantDelta={handlers.onAssistantDelta}
+          onAssistantMood={handlers.onAssistantMood}
+          onAssistantCare={handlers.onAssistantCare}
+          onAssistantDone={handlers.onAssistantDone}
+          onRegenerateStart={handlers.onRegenerateStart}
+          onEditLastUser={handlers.onEditLastUser}
+          onStateChange={handlers.onStateChange}
+          onError={handlers.onError}
+        />
+      </main>
 
-      <Toast message={toast} onClose={() => setToast("")} />
+      <Toast message={toast.msg} seq={toast.seq} suppressed={anyModalOpen} onClose={clearToast} />
 
       <Settings
+        id={settingsId}
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         onChanged={refreshMoods}
-        onToast={showToast}
       />
-      {hotlinesOpen && <Hotlines onClose={() => setHotlinesOpen(false)} />}
+
+      <Hotlines open={hotlinesOpen} onClose={() => setHotlinesOpen(false)} />
 
       <ConfirmDialog
         open={confirmNew}
@@ -245,19 +296,26 @@ export default function App() {
 
 function HeaderBtn({
   label,
+  ariaExpanded,
+  ariaControls,
   children,
   onClick,
 }: {
   label: string;
+  ariaExpanded?: boolean;
+  ariaControls?: string;
   children: React.ReactNode;
   onClick: () => void;
 }) {
   return (
     <button
+      type="button"
       title={label}
       aria-label={label}
+      aria-expanded={ariaExpanded}
+      aria-controls={ariaControls}
       onClick={onClick}
-      className="grid h-10 w-10 place-items-center rounded-full text-white/45 transition hover:bg-white/8 hover:text-white/85 sm:h-9 sm:w-9"
+      className="grid min-h-10 min-w-10 place-items-center rounded-full text-white/45 transition hover:bg-white/8 hover:text-white/85 sm:min-h-9 sm:min-w-9"
     >
       {children}
     </button>

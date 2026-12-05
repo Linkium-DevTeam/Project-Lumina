@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "../shared.css";
 
 /* 嵌入态：iframe 已由加载器裁成圆形/圆角卡片，内部画实深色底
    （部分 WebView 不支持透明 iframe，transparent 会被渲染成白色） */
@@ -12,41 +13,22 @@ body,
   overflow: hidden;
 }
 
-body {
-  color: #e8ecf2;
-  font-family:
-    system-ui,
-    -apple-system,
-    "PingFang SC",
-    "Microsoft YaHei UI",
-    "Microsoft YaHei",
-    sans-serif;
-  -webkit-font-smoothing: antialiased;
-}
-
-/* 消息淡入（与主站一致） */
-@keyframes rise {
-  from {
-    opacity: 0;
-    transform: translateY(8px);
+@keyframes orb-breathe {
+  0%,
+  100% {
+    scale: 0.94;
   }
-  to {
-    opacity: 1;
-    transform: none;
+  50% {
+    scale: 1.06;
   }
 }
-.rise {
-  animation: rise 0.4s ease-out both;
+
+@media (prefers-reduced-motion: no-preference) {
+  .orb-breathe {
+    animation: orb-breathe 5.2s ease-in-out infinite;
+  }
 }
 
-* {
-  scrollbar-width: thin;
-  scrollbar-color: rgba(160, 180, 200, 0.18) transparent;
-}
-*::-webkit-scrollbar {
-  width: 5px;
-}
-*::-webkit-scrollbar-thumb {
-  background: rgba(160, 180, 200, 0.18);
-  border-radius: 3px;
+.pb-safe {
+  padding-bottom: calc(1rem + var(--safe-b));
 }

@@ -3,6 +3,7 @@ import SoulSphere from "../soul/SoulSphere.js";
 import ChatView from "../components/ChatView.js";
 import { api, store } from "../lib/api.js";
 import { useChatThread } from "../lib/useChatThread.js";
+import { parseTrustedHttpOrigin } from "../lib/webPlatform.js";
 import { cssFor } from "../soul/palette.js";
 
 interface EmbedConfig {
@@ -13,12 +14,12 @@ interface EmbedConfig {
   greeting: string;
 }
 
-/** 读取宿主页传来的查询参数。 */
-function queryParams(): { config: string; origin: string; isPopup: boolean } {
+/** 读取宿主页传来的查询参数，并用 Origin/URL 校验宿主 origin。 */
+function queryParams(): { config: string; origin: string | null; isPopup: boolean } {
   const q = new URLSearchParams(location.search);
   return {
     config: q.get("config") ?? "",
-    origin: q.get("origin") ?? "",
+    origin: parseTrustedHttpOrigin(q.get("origin") ?? ""),
     isPopup: q.get("mode") === "popup",
   };
 }
@@ -35,7 +36,7 @@ export default function EmbedApp() {
   const [booted, setBooted] = useState(false);
   const [failed, setFailed] = useState("");
   const [preset, setPreset] = useState<EmbedConfig | null>(null);
-  // popup 直接满窗展开；没有 origin 说明不在 loader 的 iframe 里（直接访问 /embed.html），
+  // popup 直接满窗展开；没有有效 origin 说明不在 loader 的 iframe 里（直接访问 /embed.html），
   // 也默认展开——否则直接访客看到的是一整页黑底加一颗小球，会以为页面坏了。
   const [open, setOpen] = useState(() => {
     const { origin, isPopup } = queryParams();
@@ -102,7 +103,7 @@ export default function EmbedApp() {
         setPreset(conf);
 
         // 访客身份：localStorage 在 iframe 中按宿主站点分区，天然按站点隔离
-        let token = store.token;
+        const token = store.token;
         let ok = false;
         if (token) {
           try {
@@ -132,12 +133,14 @@ export default function EmbedApp() {
   if (!open) {
     return (
       <button
+        type="button"
         onClick={() => toggle(true)}
         title="和微光说说话"
-        aria-label={unread && booted ? "微光有新消息" : "打开微光"}
+        aria-label={unread && booted ? "微光有新消息，点击打开" : "打开微光"}
         className="relative grid h-[88px] w-[88px] place-items-center rounded-full"
       >
         <div
+          aria-hidden="true"
           className="absolute inset-4 rounded-full opacity-45"
           style={{
             background: `radial-gradient(circle, ${cssFor(mood)} 0%, transparent 70%)`,
@@ -145,18 +148,20 @@ export default function EmbedApp() {
           }}
         />
         <div
-          className="relative h-[52px] w-[52px] rounded-full transition-transform duration-500 hover:scale-105"
+          aria-hidden="true"
+          className="orb-breathe relative h-[52px] w-[52px] rounded-full transition-transform duration-500 hover:scale-105"
           style={{
             background: `radial-gradient(circle at 40% 36%, rgba(255,255,255,.9) 0%, ${cssFor(
               mood,
             )} 38%, rgba(11,13,18,.95) 82%)`,
             boxShadow: `0 0 26px ${cssFor(mood)}66`,
-            animation: "orb-breathe 5.2s ease-in-out infinite",
           }}
         />
-        <style>{`@keyframes orb-breathe { 0%,100% { transform: scale(.94) } 50% { transform: scale(1.06) } }`}</style>
         {unread && booted && (
-          <span className="absolute right-3.5 top-3.5 h-3 w-3 rounded-full bg-amber-300 shadow-[0_0_8px_rgba(252,211,77,.9)]" />
+          <span
+            aria-hidden="true"
+            className="absolute right-3.5 top-3.5 h-3 w-3 rounded-full bg-amber-300 shadow-[0_0_8px_rgba(252,211,77,.9)]"
+          />
         )}
       </button>
     );
@@ -168,18 +173,19 @@ export default function EmbedApp() {
       {/* 顶栏 */}
       <header className="flex items-center justify-between border-b border-white/8 px-4 py-3">
         <div className="flex items-baseline gap-2">
-          <span className="font-serif text-[14px] tracking-[0.2em] text-white/85">微光</span>
+          <h1 className="font-serif text-[14px] tracking-[0.2em] text-white/85">微光</h1>
           {preset && (
             <span className="text-[10px] tracking-wide text-white/30">{preset.providerLabel}</span>
           )}
         </div>
         <div className="flex items-center gap-1">
           <button
+            type="button"
             onClick={() => toggle(false)}
             aria-label="收起微光"
-            className="grid h-8 w-8 place-items-center rounded-full text-white/45 transition hover:bg-white/10 hover:text-white"
+            className="grid min-h-8 min-w-8 place-items-center rounded-full text-white/45 transition hover:bg-white/10 hover:text-white"
           >
-            <svg viewBox="0 0 24 24" className="h-4 w-4 fill-none stroke-current stroke-2">
+            <svg viewBox="0 0 24 24" className="h-4 w-4 fill-none stroke-current stroke-2" aria-hidden="true">
               <path d="M6 6l12 12M18 6L6 18" strokeLinecap="round" />
             </svg>
           </button>
@@ -187,43 +193,45 @@ export default function EmbedApp() {
       </header>
 
       {/* 主体 */}
-      {failed ? (
-        <div className="flex flex-1 items-center justify-center px-6 text-center text-[13px] leading-6 text-white/40">
-          {failed}
-        </div>
-      ) : !booted ? (
-        <div className="flex flex-1 items-center justify-center text-[13px] text-white/30">
-          正在点亮…
-        </div>
-      ) : (
-        <div className="flex min-h-0 flex-1 flex-col">
-          <div className="relative flex flex-col items-center pt-1 pb-2">
-            <SoulSphere mood={mood} state={orbState} className="h-24 w-24" />
+      <main className="flex min-h-0 flex-1 flex-col">
+        {failed ? (
+          <div role="alert" className="flex flex-1 items-center justify-center px-6 text-center text-[13px] leading-6 text-white/40">
+            {failed}
           </div>
-          {turns.length === 0 && preset?.greeting && (
-            <div className="px-5 pb-1">
-              <div className="rise max-w-[92%] rounded-2xl border border-white/8 bg-white/[0.04] px-4 py-3 text-[13.5px] leading-6 text-white/75">
-                {preset.greeting}
-              </div>
+        ) : !booted ? (
+          <div role="status" className="flex flex-1 items-center justify-center text-[13px] text-white/30">
+            正在点亮…
+          </div>
+        ) : (
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className="relative flex flex-col items-center pt-1 pb-2">
+              <SoulSphere mood={mood} state={orbState} className="h-24 w-24" />
             </div>
-          )}
-          <ChatView
-            turns={turns}
-            care={care}
-            speakingIndex={speakingIndex}
-            onSpeak={handlers.onSpeak}
-            onUserTurn={handlers.onUserTurn}
-            onAssistantDelta={handlers.onAssistantDelta}
-            onAssistantMood={handlers.onAssistantMood}
-            onAssistantCare={handlers.onAssistantCare}
-            onAssistantDone={handlers.onAssistantDone}
-            onRegenerateStart={handlers.onRegenerateStart}
-            onEditLastUser={handlers.onEditLastUser}
-            onStateChange={handlers.onStateChange}
-            onError={handlers.onError}
-          />
-        </div>
-      )}
+            {turns.length === 0 && preset?.greeting && (
+              <div className="px-5 pb-1">
+                <div className="rise pretty-text max-w-[92%] rounded-2xl border border-white/8 bg-white/[0.04] px-4 py-3 text-[13.5px] leading-6 text-white/75">
+                  {preset.greeting}
+                </div>
+              </div>
+            )}
+            <ChatView
+              turns={turns}
+              care={care}
+              speakingIndex={speakingIndex}
+              onSpeak={handlers.onSpeak}
+              onUserTurn={handlers.onUserTurn}
+              onAssistantDelta={handlers.onAssistantDelta}
+              onAssistantMood={handlers.onAssistantMood}
+              onAssistantCare={handlers.onAssistantCare}
+              onAssistantDone={handlers.onAssistantDone}
+              onRegenerateStart={handlers.onRegenerateStart}
+              onEditLastUser={handlers.onEditLastUser}
+              onStateChange={handlers.onStateChange}
+              onError={handlers.onError}
+            />
+          </div>
+        )}
+      </main>
     </div>
   );
 }

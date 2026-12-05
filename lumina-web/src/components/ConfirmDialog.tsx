@@ -1,5 +1,6 @@
-import { useEffect, useRef } from "react";
-import { useModal } from "../lib/useModal.js";
+import { useId, useRef } from "react";
+import { useModalDialog } from "../lib/useModal.js";
+import { closeTopLayer } from "../lib/webPlatform.js";
 
 interface Props {
   open: boolean;
@@ -14,7 +15,7 @@ interface Props {
   onClose: () => void;
 }
 
-/** 二次确认：用于清空对话、删除钥匙等不可逆操作。 */
+/** 二次确认：基于原生模态 <dialog>（不可逆操作默认聚焦安全按钮）。 */
 export default function ConfirmDialog({
   open,
   title,
@@ -26,40 +27,40 @@ export default function ConfirmDialog({
   onConfirm,
   onClose,
 }: Props) {
-  useModal(open, onClose);
-  const cancelRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
 
-  useEffect(() => {
-    if (open) cancelRef.current?.focus();
-  }, [open]);
+  useModalDialog(dialogRef, open, onClose);
 
-  if (!open) return null;
+  const dismiss = () => {
+    const dialog = dialogRef.current;
+    if (dialog?.open) void closeTopLayer(dialog);
+    else onClose();
+  };
 
   return (
-    <div
-      className="fixed inset-0 z-[60] grid place-items-center bg-black/55 p-6 backdrop-blur-sm"
-      onClick={onClose}
+    <dialog
+      ref={dialogRef}
+      {...({ closedby: "any" } as Record<string, string>)}
+      aria-labelledby={titleId}
+      className="lumina-dialog w-full max-w-sm"
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="confirm-title"
-        className="fadein w-full max-w-sm rounded-3xl border border-white/10 bg-[#12151d] p-6 shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <h2 id="confirm-title" className="font-serif text-[17px] text-white/95">
+      <div className="rounded-3xl border border-white/10 bg-[#12151d] p-6 shadow-2xl">
+        <h1 id={titleId} className="font-serif text-[17px] text-white/95">
           {title}
-        </h2>
-        {body && <p className="mt-2.5 text-[13px] leading-6 text-white/55">{body}</p>}
+        </h1>
+        {body && <p className="pretty-text mt-2.5 text-[13px] leading-6 text-white/55">{body}</p>}
         <div className="mt-6 flex gap-2.5">
           <button
-            ref={cancelRef}
-            onClick={onClose}
+            type="button"
+            autoFocus
+            onClick={dismiss}
             className="flex-1 rounded-xl border border-white/12 py-2.5 text-[13.5px] text-white/75 transition hover:bg-white/8"
           >
             {cancelLabel}
           </button>
           <button
+            type="button"
             onClick={onConfirm}
             disabled={busy}
             className={`flex-1 rounded-xl py-2.5 text-[13.5px] font-medium transition disabled:opacity-50 ${
@@ -72,6 +73,6 @@ export default function ConfirmDialog({
           </button>
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }

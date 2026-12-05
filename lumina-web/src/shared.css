@@ -1,0 +1,424 @@
+@property --fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+:root {
+  color-scheme: dark;
+  /* iOS / 横屏安全区（刘海屏 / 手势条） */
+  --safe-b: env(safe-area-inset-bottom, 0px);
+  --safe-t: env(safe-area-inset-top, 0px);
+  --safe-l: env(safe-area-inset-left, 0px);
+  --safe-r: env(safe-area-inset-right, 0px);
+  /* 文本层级：正文 / 次要 / 辅助 */
+  --t1: rgba(255, 255, 255, 0.9);
+  --t2: rgba(255, 255, 255, 0.55);
+  --t3: rgba(255, 255, 255, 0.38);
+  --line: rgba(255, 255, 255, 0.09);
+  /* 滚动条令牌：满足 WCAG 1.4.11 非文本 3:1 对比度 */
+  --scrollbar-thumb: rgba(154, 182, 208, 0.45);
+  --scrollbar-track: transparent;
+  --accent-color: #7dd3dc;
+  --target-size: 24px;
+}
+
+@media (pointer: coarse) {
+  :root {
+    --target-size: 44px;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --scrollbar-thumb: #ffffff;
+    --scrollbar-track: #000000;
+  }
+}
+
+body {
+  color: #e8ecf2;
+  font-family:
+    system-ui,
+    -apple-system,
+    "PingFang SC",
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  overflow-wrap: break-word;
+}
+
+:where(a, code) {
+  overflow-wrap: anywhere;
+}
+
+::selection {
+  background: rgba(120, 180, 200, 0.35);
+}
+
+/* ── 排版：标题均衡换行，说明段避免孤字 ── */
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+
+.pretty-text {
+  text-wrap: pretty;
+}
+
+/* ── 键盘可达性：统一可见焦点环（输入框自带 focus 边框） ── */
+:where(button, a:any-link, summary, input[type="checkbox"], select):focus-visible {
+  outline: 2px solid rgba(160, 220, 230, 0.72);
+  outline-offset: 3px;
+}
+
+/* ── 触屏目标尺寸与自然交互按压反馈 ── */
+@media (pointer: coarse) {
+  :where(button, select, input:not([type="checkbox"], [type="radio"]), [role="button"]) {
+    min-block-size: var(--target-size);
+    min-inline-size: var(--target-size);
+  }
+}
+
+@layer base {
+  @media (prefers-reduced-motion: no-preference) {
+    :where(button) {
+      transition-property: color, background-color, border-color, opacity, box-shadow, scale;
+      transition-duration: 150ms;
+      transition-timing-function: ease-out;
+    }
+
+    :where(button):active:not(:disabled) {
+      scale: 0.97;
+    }
+  }
+}
+
+/* ── 强对比度（Windows Forced Colors）适配 ── */
+@media (forced-colors: active) {
+  :where(button, a:any-link, summary, input[type="checkbox"], select):focus-visible {
+    outline: 2px solid CanvasText;
+  }
+
+  .lumina-dialog > div,
+  .lumina-drawer > div,
+  .lumina-toast > div {
+    border: 1px solid CanvasText;
+  }
+
+  [aria-pressed="true"] {
+    border: 2px solid Highlight;
+  }
+}
+
+/* ── 滚动条定制：限定作用域，不用全局 * ── */
+:root,
+.lumina-scroll,
+textarea {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  :root,
+  .lumina-scroll,
+  textarea {
+    scrollbar-width: auto;
+  }
+  :root::-webkit-scrollbar,
+  .lumina-scroll::-webkit-scrollbar,
+  textarea::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  :root::-webkit-scrollbar-thumb,
+  .lumina-scroll::-webkit-scrollbar-thumb,
+  textarea::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 3px;
+  }
+  :root::-webkit-scrollbar-track,
+  .lumina-scroll::-webkit-scrollbar-track,
+  textarea::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+/* ── 自动撑高文本框（配合显式 width 与 height: auto） ── */
+textarea {
+  field-sizing: content;
+  height: auto;
+}
+
+/* ── 纵向可滚动区域阴影提示（scroll-state 容器查询 + 滚动动画回退） ── */
+.lumina-scroll-shadows {
+  container-type: scroll-state;
+}
+
+.lumina-scroll-shadows::before,
+.lumina-scroll-shadows::after {
+  content: "";
+  display: block;
+  position: sticky;
+  block-size: 1rem;
+  z-index: 1;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+.lumina-scroll-shadows::before {
+  inset-block-start: 0;
+  margin-block-end: -1rem;
+  background: radial-gradient(farthest-side at 50% 0, rgb(0 0 0 / 0.45), transparent);
+}
+
+.lumina-scroll-shadows::after {
+  inset-block-end: 0;
+  margin-block-start: -1rem;
+  background: radial-gradient(farthest-side at 50% 100%, rgb(0 0 0 / 0.45), transparent);
+}
+
+@container scroll-state(scrollable: block-start) {
+  .lumina-scroll-shadows::before {
+    opacity: 1;
+  }
+}
+
+@container scroll-state(scrollable: block-end) {
+  .lumina-scroll-shadows::after {
+    opacity: 1;
+  }
+}
+
+@keyframes lumina-show-shadow {
+  to {
+    opacity: 1;
+  }
+}
+
+@supports not (container-type: scroll-state) {
+  .lumina-scroll-shadows::before,
+  .lumina-scroll-shadows::after {
+    animation: lumina-show-shadow linear both;
+    animation-timeline: scroll();
+  }
+
+  .lumina-scroll-shadows::before {
+    animation-range: 0 2rem;
+  }
+
+  .lumina-scroll-shadows::after {
+    animation-direction: reverse;
+    animation-range: calc(100% - 2rem) 100%;
+  }
+}
+
+/* ── 横向隐藏滚动条列表的边缘渐隐提示（scroll-driven mask + IntersectionObserver 回退） ── */
+.lumina-scroll-fade-x {
+  --fade-size: 1.75rem;
+  --fade-dir: right;
+  --fade-start-pos: 0;
+  --fade-end-pos: 100%;
+  scroll-padding-inline: var(--fade-size);
+  scroll-snap-type: x proximity;
+  mask:
+    linear-gradient(black, black) no-clip subtract,
+    linear-gradient(to var(--fade-dir), black, transparent) var(--fade-start-pos) 0 /
+      var(--fade-start) 100% no-repeat no-clip,
+    linear-gradient(to var(--fade-dir), transparent, black) var(--fade-end-pos) 0 /
+      var(--fade-end) 100% no-repeat no-clip;
+  animation:
+    lumina-reveal-fade-start linear both,
+    lumina-hide-fade-end linear both;
+  animation-timeline: scroll(self inline);
+  animation-range:
+    0 var(--fade-size),
+    calc(100% - var(--fade-size)) 100%;
+  transition:
+    --fade-start 0.2s,
+    --fade-end 0.2s;
+
+  &:dir(rtl) {
+    --fade-dir: left;
+    --fade-start-pos: 100%;
+    --fade-end-pos: 0;
+  }
+
+  &.more-start {
+    --fade-start: var(--fade-size);
+  }
+
+  &.more-end {
+    --fade-end: var(--fade-size);
+  }
+}
+
+@keyframes lumina-reveal-fade-start {
+  to {
+    --fade-start: var(--fade-size);
+  }
+}
+
+@keyframes lumina-hide-fade-end {
+  from {
+    --fade-end: var(--fade-size);
+  }
+}
+
+/* ── 隐藏滚动条工具类 ── */
+.no-scrollbar {
+  scrollbar-width: none;
+}
+
+@supports not (scrollbar-width: none) {
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+/* ── 共享动效（在 prefers-reduced-motion: no-preference 内启用） ── */
+@keyframes rise {
+  from {
+    opacity: 0;
+    translate: 0 8px;
+  }
+  to {
+    opacity: 1;
+    translate: none;
+  }
+}
+
+@keyframes fadein {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes caret {
+  0%,
+  45% {
+    opacity: 1;
+  }
+  55%,
+  100% {
+    opacity: 0.15;
+  }
+}
+
+@keyframes dot {
+  0%,
+  80%,
+  100% {
+    opacity: 0.2;
+    translate: 0 0;
+  }
+  40% {
+    opacity: 0.9;
+    translate: 0 -2px;
+  }
+}
+
+@keyframes soul-breathe {
+  0%,
+  100% {
+    scale: 0.94;
+    opacity: 0.82;
+  }
+  50% {
+    scale: 1.05;
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .rise {
+    animation: rise 0.45s ease-out both;
+  }
+  .fadein {
+    animation: fadein 0.55s ease-out both;
+  }
+  .soul-fallback {
+    animation: soul-breathe 5.2s ease-in-out infinite;
+  }
+}
+
+.caret::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-left: 2px;
+  vertical-align: -0.16em;
+  border-radius: 1px;
+  background: rgba(150, 220, 230, 0.85);
+
+  @media (prefers-reduced-motion: no-preference) {
+    animation: caret 1.1s steps(1, end) infinite;
+  }
+}
+
+.thinking-dot {
+  display: inline-block;
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+  background: currentColor;
+
+  @media (prefers-reduced-motion: no-preference) {
+    animation: dot 1.4s ease-in-out infinite;
+  }
+}
+
+/* 光球的背景氤氲 */
+.aura {
+  filter: blur(72px);
+  transition: background 2.5s ease;
+}
+
+/* 消息操作行：触屏（无悬停能力）常显；支持 hover 的设备在悬停、聚焦或反馈态时显现 */
+.turn-actions {
+  opacity: 1;
+}
+
+@media (hover: hover) {
+  .turn-actions {
+    opacity: 0;
+    transition: opacity 0.18s ease;
+  }
+  .turn-group:hover .turn-actions,
+  .turn-group:focus-within .turn-actions,
+  .turn-actions:has([data-copied], [data-failed]) {
+    opacity: 1;
+  }
+}
+
+/* 历史消息屏外渲染延迟（仅用于远高于首屏的早期轮次） */
+.turn-deferred {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 72px;
+}
+
+/* ── View Transitions 与平滑滚动减动效兜底 ── */
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+
+  .lumina-scroll {
+    scroll-behavior: auto !important;
+  }
+}

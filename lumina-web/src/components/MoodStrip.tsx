@@ -23,7 +23,7 @@ export default function MoodStrip({ moods }: { moods: Array<Mood & { at: string 
             key={`${m.at}-${i}`}
             aria-hidden="true"
             title={`${EMOTION_LABEL[m.emotion]} · ${Math.round(m.intensity * 100)}%`}
-            className="inline-block rounded-full transition-all duration-700 hover:scale-125"
+            className="inline-block rounded-full transition-[transform,opacity] duration-500 hover:scale-125"
             style={{
               width: size,
               height: size,

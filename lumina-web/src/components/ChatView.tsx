@@ -1,5 +1,10 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useRef, useState } from "react";
 import { chatStream, type CareInfo, type ChatTurn, type TurnMode, type UsageInfo } from "../lib/api.js";
+import {
+  copyToClipboard,
+  isImeComposing,
+  nextDistinctAnnouncement,
+} from "../lib/webPlatform.js";
 import type { OrbState } from "../soul/orb.js";
 import CareCard from "./CareCard.js";
 import { IconArrowDown, IconCheck, IconCopy, IconEdit, IconRefresh, IconVolume } from "./icons.js";
@@ -44,6 +49,7 @@ const STARTERS = ["今天有点累", "睡不着，脑子停不下来", "有件�
 interface TurnProps {
   turn: ChatTurn;
   index: number;
+  deferred?: boolean;
   speaking: boolean;
   streaming: boolean;
   canEdit?: boolean;
@@ -54,30 +60,8 @@ interface TurnProps {
   onRegenerate?: () => void;
 }
 
-/** 复制到剪贴板（非安全上下文/旧浏览器降级到选区复制）。 */
-async function copyText(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    try {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      const ok = document.execCommand("copy");
-      document.body.removeChild(ta);
-      return ok;
-    } catch {
-      return false;
-    }
-  }
-}
-
 const actionCls =
-  "flex items-center gap-1 rounded-full px-2 py-1.5 text-[11px] text-white/45 transition hover:bg-white/8 hover:text-white/80";
+  "flex min-h-7 min-w-7 items-center justify-center gap-1 rounded-full px-2 py-1 text-[11px] text-white/45 transition hover:bg-white/8 hover:text-white/80";
 
 /**
  * 单条消息（memo）：流式增量只替换最后一条的 turn 对象，
@@ -86,6 +70,7 @@ const actionCls =
 const MemoTurn = memo(function MemoTurn({
   turn,
   index,
+  deferred = false,
   speaking,
   streaming,
   canEdit = false,
@@ -95,10 +80,13 @@ const MemoTurn = memo(function MemoTurn({
   onEdit,
   onRegenerate,
 }: TurnProps) {
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const [copyStatus, setCopyStatus] = useState("");
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(turn.content);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const editFormRef = useRef<HTMLFormElement>(null);
+  const editFieldId = useId();
 
   useEffect(
     () => () => {
@@ -108,25 +96,41 @@ const MemoTurn = memo(function MemoTurn({
   );
 
   const onCopy = async () => {
-    const ok = await copyText(turn.content);
-    if (!ok) return;
-    setCopied(true);
+    const ok = await copyToClipboard(turn.content);
     if (copyTimer.current) clearTimeout(copyTimer.current);
-    copyTimer.current = setTimeout(() => setCopied(false), 1600);
+    setCopyState(ok ? "copied" : "failed");
+    const msg = nextDistinctAnnouncement(ok ? "已复制" : "复制失败");
+    setCopyStatus("");
+    requestAnimationFrame(() => setCopyStatus(msg));
+    copyTimer.current = setTimeout(() => {
+      setCopyState("idle");
+      setCopyStatus("");
+    }, 1800);
   };
 
   if (turn.role === "user") {
     if (editing) {
       const save = () => {
         const text = draft.trim();
-        if (!text) return;
+        if (!text || text === turn.content.trim()) return;
         setEditing(false);
         onEdit?.(text);
       };
       return (
         <div className="rise flex flex-col items-end gap-1.5">
-          <div className="w-full max-w-[92%] rounded-3xl rounded-br-lg border border-teal-200/25 bg-white/[0.06] p-1.5">
+          <form
+            ref={editFormRef}
+            onSubmit={(e) => {
+              e.preventDefault();
+              save();
+            }}
+            className="w-full max-w-[92%] rounded-3xl rounded-br-lg border border-teal-200/25 bg-white/[0.06] p-1.5"
+          >
+            <label htmlFor={editFieldId} className="sr-only">
+              编辑这条消息
+            </label>
             <textarea
+              id={editFieldId}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
@@ -135,21 +139,21 @@ const MemoTurn = memo(function MemoTurn({
                   setEditing(false);
                   setDraft(turn.content);
                 }
-                if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
+                if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !isImeComposing(e.nativeEvent)) {
                   e.preventDefault();
-                  save();
+                  editFormRef.current?.requestSubmit();
                 }
               }}
               autoFocus
               rows={Math.min(6, Math.max(1, Math.ceil(draft.length / 34)))}
               maxLength={MAX_LEN}
-              aria-label="编辑这条消息"
-              className="w-full resize-none bg-transparent px-3 py-2 text-[14.5px] leading-7 text-white/90 outline-none"
+              className="w-full resize-none bg-transparent px-3 py-2 text-base leading-7 text-white/90 outline-none sm:text-[14.5px]"
             />
             <div className="flex items-center justify-between gap-2 px-1 pt-1">
               <span className="text-[10.5px] text-white/30">⌘/Ctrl + Enter 保存</span>
               <div className="flex gap-1.5">
                 <button
+                  type="button"
                   onClick={() => {
                     setEditing(false);
                     setDraft(turn.content);
@@ -159,7 +163,7 @@ const MemoTurn = memo(function MemoTurn({
                   取消
                 </button>
                 <button
-                  onClick={save}
+                  type="submit"
                   disabled={!draft.trim() || draft.trim() === turn.content.trim()}
                   className="rounded-full bg-white/90 px-3 py-1 text-[11px] font-medium text-[#0b0d12] transition hover:bg-white disabled:opacity-35"
                 >
@@ -167,19 +171,20 @@ const MemoTurn = memo(function MemoTurn({
                 </button>
               </div>
             </div>
-          </div>
+          </form>
         </div>
       );
     }
 
     return (
-      <div className="rise group flex flex-col items-end gap-1">
+      <div className={`rise turn-group flex flex-col items-end gap-1 ${deferred ? "turn-deferred" : ""}`}>
         <div className="max-w-[82%] rounded-3xl rounded-br-lg border border-white/8 bg-white/[0.055] px-4 py-2.5 text-[14.5px] leading-7 whitespace-pre-wrap text-white/85">
           {turn.content}
         </div>
-        <div className="flex items-center gap-0.5 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100">
+        <div className="turn-actions flex items-center gap-0.5">
           {canEdit && !streaming && (
             <button
+              type="button"
               onClick={() => {
                 setDraft(turn.content);
                 setEditing(true);
@@ -191,10 +196,22 @@ const MemoTurn = memo(function MemoTurn({
               <span className="hidden sm:inline">编辑</span>
             </button>
           )}
-          <button onClick={onCopy} aria-label="复制这条消息" className={actionCls}>
-            {copied ? <IconCheck className="h-3 w-3" /> : <IconCopy className="h-3 w-3" />}
-            <span className="hidden sm:inline">{copied ? "已复制" : "复制"}</span>
+          <button
+            type="button"
+            onClick={onCopy}
+            aria-label="复制这条消息"
+            data-copied={copyState === "copied" ? "" : undefined}
+            data-failed={copyState === "failed" ? "" : undefined}
+            className={actionCls}
+          >
+            {copyState === "copied" ? <IconCheck className="h-3 w-3" /> : <IconCopy className="h-3 w-3" />}
+            <span className="hidden sm:inline">
+              {copyState === "copied" ? "已复制" : copyState === "failed" ? "复制失败" : "复制"}
+            </span>
           </button>
+          <span className="sr-only" role="status" aria-live="polite">
+            {copyStatus}
+          </span>
         </div>
       </div>
     );
@@ -203,8 +220,8 @@ const MemoTurn = memo(function MemoTurn({
   const isStreaming = streaming;
 
   return (
-    <div className="rise">
-      <div className="group flex items-start gap-2.5">
+    <div className={`rise ${deferred ? "turn-deferred" : ""}`}>
+      <div className="turn-group flex items-start gap-2.5">
         <span
           aria-hidden="true"
           className={`mt-[11px] h-1.5 w-1.5 shrink-0 rounded-full bg-teal-300/70 shadow-[0_0_8px_rgba(94,200,220,.8)] ${
@@ -220,25 +237,39 @@ const MemoTurn = memo(function MemoTurn({
             {turn.content}
           </p>
 
-          {/* 悬停/键盘聚焦时出现的操作行 */}
+          {/* 悬停/键盘聚焦时出现的操作行（触屏设备常显） */}
           {!isStreaming && (
-            <div className="mt-1 flex items-center gap-1 opacity-100 transition-opacity duration-200 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100">
-              <button onClick={onCopy} className={actionCls} aria-label="复制这条回复">
-                {copied ? <IconCheck className="h-3 w-3" /> : <IconCopy className="h-3 w-3" />}
-                <span className="hidden sm:inline">{copied ? "已复制" : "复制"}</span>
-              </button>
+            <div className="turn-actions mt-1 flex items-center gap-1">
               <button
+                type="button"
+                onClick={onCopy}
+                data-copied={copyState === "copied" ? "" : undefined}
+                data-failed={copyState === "failed" ? "" : undefined}
+                className={actionCls}
+                aria-label="复制这条回复"
+              >
+                {copyState === "copied" ? <IconCheck className="h-3 w-3" /> : <IconCopy className="h-3 w-3" />}
+                <span className="hidden sm:inline">
+                  {copyState === "copied" ? "已复制" : copyState === "failed" ? "复制失败" : "复制"}
+                </span>
+              </button>
+              <span className="sr-only" role="status" aria-live="polite">
+                {copyStatus}
+              </span>
+              <button
+                type="button"
                 onClick={() => onSpeak(turn.content, speaking ? null : index)}
-                className={`flex items-center gap-1 rounded-full px-2 py-1.5 text-[11px] transition hover:bg-white/8 ${
+                className={`flex min-h-7 min-w-7 items-center justify-center gap-1 rounded-full px-2 py-1 text-[11px] transition hover:bg-white/8 ${
                   speaking ? "text-teal-200/90" : "text-white/45 hover:text-white/80"
                 }`}
-                aria-label={speaking ? "停止朗读" : "读给我听"}
+                aria-label={speaking ? "停止朗读" : "朗读这条回复"}
               >
                 <IconVolume className="h-3 w-3" />
                 <span className="hidden sm:inline">{speaking ? "停止" : "朗读"}</span>
               </button>
               {canRegenerate && (
                 <button
+                  type="button"
                   onClick={onRegenerate}
                   className={actionCls}
                   aria-label="重新生成这条回复"
@@ -286,11 +317,14 @@ export default function ChatView({
   const [source, setSource] = useState<string | null>(null);
   const [showJump, setShowJump] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const jumpBtnRef = useRef<HTMLButtonElement>(null);
+  const formRef = useRef<HTMLFormElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const fullRef = useRef("");
   const stickRef = useRef(true);
   const streamingRef = useRef(false);
+  const inputId = useId();
 
   // ── 流式增量合帧：每个 delta 只累加到 ref，rAF 里合并成一次 setState ──
   const pendingRef = useRef<{ chunk: string; full: string } | null>(null);
@@ -347,6 +381,7 @@ export default function ChatView({
     if (!el) return;
     stickRef.current = true;
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    inputRef.current?.focus({ preventScroll: true });
   }, []);
 
   const useStarter = useCallback(
@@ -449,10 +484,7 @@ export default function ChatView({
   const onRegenerate = useCallback(() => regenerateRef.current(), []);
   const onEdit = useCallback((text: string) => editRef.current(text), []);
 
-  const lastUserIndex = (() => {
-    for (let i = turns.length - 1; i >= 0; i--) if (turns[i]!.role === "user") return i;
-    return -1;
-  })();
+  const lastUserIndex = turns.findLastIndex((t) => t.role === "user");
   const last = turns[turns.length - 1];
   const awaiting = streaming && (!last || last.role === "user");
   const nearLimit = input.length > MAX_LEN - 800;
@@ -462,17 +494,21 @@ export default function ChatView({
       {/* 消息区 */}
       <div
         ref={scrollRef}
+        tabIndex={-1}
         onScroll={(e) => {
           const el = e.currentTarget;
           const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < STICK_THRESHOLD;
           stickRef.current = atBottom;
+          if (atBottom && document.activeElement === jumpBtnRef.current) {
+            el.focus({ preventScroll: true });
+          }
           setShowJump(!atBottom);
         }}
         role="log"
         aria-live="polite"
         aria-relevant="additions"
         aria-label="对话记录"
-        className="min-h-0 flex-1 overflow-y-auto px-5"
+        className="lumina-scroll lumina-scroll-shadows min-h-0 flex-1 overflow-y-auto px-5 scroll-pb-16 outline-none"
       >
         <div
           className={`mx-auto flex max-w-2xl flex-col gap-5 pb-4 ${
@@ -482,8 +518,8 @@ export default function ChatView({
           {turns.length === 0 && !streaming && (
             <div className="fadein flex flex-col items-center gap-6 text-center">
               <div>
-                <p className="font-serif text-[19px] tracking-wide text-white/85">今晚想从哪儿说起？</p>
-                <p className="mt-2 text-[13px] leading-6 text-white/42">
+                <h2 className="font-serif text-[19px] tracking-wide text-white/85">今晚想从哪儿说起？</h2>
+                <p className="pretty-text mt-2 text-[13px] leading-6 text-white/42">
                   不用组织语言，也不用讲得清楚。想到哪儿，说到哪儿。
                 </p>
               </div>
@@ -491,6 +527,7 @@ export default function ChatView({
                 {STARTERS.map((s) => (
                   <button
                     key={s}
+                    type="button"
                     onClick={() => useStarter(s)}
                     className="rounded-full border border-white/10 bg-white/[0.03] px-4 py-2.5 text-[12.5px] text-white/65 transition hover:border-white/20 hover:bg-white/[0.07] hover:text-white/90"
                   >
@@ -505,6 +542,7 @@ export default function ChatView({
               key={i}
               turn={t}
               index={i}
+              deferred={turns.length > 16 && i < turns.length - 12}
               speaking={speakingIndex === i}
               streaming={streaming && i === turns.length - 1 && t.role === "assistant"}
               canEdit={i === lastUserIndex && !streaming}
@@ -518,13 +556,13 @@ export default function ChatView({
 
           {/* 首字未到：让"空等"有形状 */}
           {awaiting && (
-            <div className="rise flex items-center gap-2.5" aria-label="微光正在思考">
+            <div className="rise flex items-center gap-2.5" role="status" aria-label="微光正在思考">
               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-teal-300/70 shadow-[0_0_8px_rgba(94,200,220,.8)]" />
               <span className="flex items-center gap-1 text-[12.5px] text-white/40">
                 正在想
-                <span className="thinking-dot" />
-                <span className="thinking-dot" style={{ animationDelay: "0.18s" }} />
-                <span className="thinking-dot" style={{ animationDelay: "0.36s" }} />
+                <span className="thinking-dot" aria-hidden="true" />
+                <span className="thinking-dot" style={{ animationDelay: "0.18s" }} aria-hidden="true" />
+                <span className="thinking-dot" style={{ animationDelay: "0.36s" }} aria-hidden="true" />
               </span>
             </div>
           )}
@@ -540,6 +578,8 @@ export default function ChatView({
       {showJump && (
         <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
           <button
+            ref={jumpBtnRef}
+            type="button"
             onClick={jumpToLatest}
             className="pointer-events-auto flex items-center gap-1.5 rounded-full border border-white/12 bg-[#151922]/92 px-3 py-1.5 text-[11.5px] text-white/65 shadow-lg backdrop-blur transition hover:bg-[#1b2029] hover:text-white/90"
           >
@@ -550,47 +590,62 @@ export default function ChatView({
       )}
 
       {/* 输入区 */}
-      <div className="px-4 pt-2 pb-safe sm:px-5">
-        <div className="mx-auto max-w-2xl">
+      <div className="pl-[max(1rem,var(--safe-l))] pr-[max(1rem,var(--safe-r))] pt-2 pb-safe sm:pl-[max(1.25rem,var(--safe-l))] sm:pr-[max(1.25rem,var(--safe-r))]">
+        <form
+          ref={formRef}
+          onSubmit={(e) => {
+            e.preventDefault();
+            send();
+          }}
+          className="mx-auto max-w-2xl"
+        >
           <div className="flex items-end gap-2">
             <div className="relative w-full">
+              <label htmlFor={inputId} className="sr-only">
+                输入想说的话
+              </label>
               <textarea
+                id={inputId}
                 ref={inputRef}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onFocus={() => onStateChange("listening")}
                 onBlur={() => onStateChange("idle")}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
-                    send();
+                    if (isImeComposing(e.nativeEvent)) return;
+                    formRef.current?.requestSubmit();
                   }
                 }}
                 rows={1}
                 maxLength={MAX_LEN}
-                aria-label="输入想说的话"
+                enterKeyHint="send"
                 placeholder="说点什么…"
-                className="max-h-40 min-h-[52px] w-full resize-none rounded-[26px] border border-white/10 bg-white/[0.04] px-5 py-3.5 text-[14.5px] leading-6 text-white/90 outline-none transition-colors placeholder:text-white/35 focus:border-teal-200/35 focus:bg-white/[0.055]"
+                className="max-h-40 min-h-[52px] w-full resize-none rounded-[26px] border border-white/10 bg-white/[0.04] px-5 py-3.5 text-base leading-6 text-white/90 outline-none transition-colors placeholder:text-white/35 focus:border-teal-200/35 focus:bg-white/[0.055] sm:text-[14.5px]"
               />
             </div>
-            <button
-              onClick={streaming ? () => abortRef.current?.abort() : send}
-              disabled={!streaming && !input.trim()}
-              className={`grid h-[52px] w-[52px] shrink-0 place-items-center rounded-full transition ${
-                streaming
-                  ? "border border-white/15 bg-white/10 text-white/80 hover:bg-white/15"
-                  : "bg-white/90 text-[#0b0d12] hover:bg-white disabled:opacity-25"
-              }`}
-              aria-label={streaming ? "停止生成" : "发送"}
-            >
-              {streaming ? (
-                <span className="block h-3 w-3 rounded-[3px] bg-current" />
-              ) : (
+            {streaming ? (
+              <button
+                type="button"
+                onClick={() => abortRef.current?.abort()}
+                className="grid h-[52px] w-[52px] shrink-0 place-items-center rounded-full border border-white/15 bg-white/10 text-white/80 transition hover:bg-white/15"
+                aria-label="停止生成"
+              >
+                <span className="block h-3 w-3 rounded-[3px] bg-current" aria-hidden="true" />
+              </button>
+            ) : (
+              <button
+                type="submit"
+                disabled={!input.trim()}
+                className="grid h-[52px] w-[52px] shrink-0 place-items-center rounded-full bg-white/90 text-[#0b0d12] transition hover:bg-white disabled:opacity-25"
+                aria-label="发送"
+              >
                 <svg viewBox="0 0 24 24" className="h-5 w-5 fill-none stroke-current stroke-2" aria-hidden="true">
                   <path d="M12 19V5M5 12l7-7 7 7" strokeLinecap="round" strokeLinejoin="round" />
                 </svg>
-              )}
-            </button>
+              </button>
+            )}
           </div>
           <div className="mt-2 flex items-center justify-between px-2 text-[10.5px] text-white/28">
             <span className="hidden sm:inline">Enter 发送 · Shift + Enter 换行</span>
@@ -603,7 +658,7 @@ export default function ChatView({
               <span />
             )}
           </div>
-        </div>
+        </form>
       </div>
     </div>
   );

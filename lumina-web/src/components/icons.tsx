@@ -106,16 +106,25 @@ export const IconEdit = (p: SVGProps<SVGSVGElement>) => (
   </Base>
 );
 
-/** 加载态小圆环 */
+/** 显示密码 */
+export const IconEye = (p: SVGProps<SVGSVGElement>) => (
+  <Base {...p}>
+    <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z" />
+    <circle cx="12" cy="12" r="2.8" />
+  </Base>
+);
+
+/** 隐藏密码 */
+export const IconEyeOff = (p: SVGProps<SVGSVGElement>) => (
+  <Base {...p}>
+    <path d="M3 3l18 18" />
+    <path d="M10.6 10.6a2.8 2.8 0 0 0 3.8 3.8" />
+    <path d="M9.4 5.3A10.6 10.6 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.3 4.3" />
+    <path d="M6.2 6.2C3.8 8 2 12 2 12s3.5 7 10 7c1.6 0 3-.4 4.3-1" />
+  </Base>
+);
+
+/** 加载态小圆环（减动效下减速而不静止，forced-colors 下保持可见） */
 export const Spinner = ({ className = "" }: { className?: string }) => (
-  <svg viewBox="0 0 24 24" className={`animate-spin ${className}`} aria-hidden="true">
-    <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" strokeOpacity="0.2" strokeWidth="2.4" />
-    <path
-      d="M21 12a9 9 0 0 0-9-9"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2.4"
-      strokeLinecap="round"
-    />
-  </svg>
+  <span className={`lumina-spinner ${className}`} aria-hidden="true" />
 );

@@ -123,12 +123,17 @@ export class SoulOrb {
   private buf: WebGLBuffer | null = null;
   private uniforms: Record<string, WebGLUniformLocation | null> = {};
   private ro: ResizeObserver | null = null;
+  private io: IntersectionObserver | null = null;
+  private motionMql: MediaQueryList | null = null;
   private raf = 0;
   private last = 0;
   private phase = 0;
   /** 尺寸脏标记：只在 ResizeObserver 通知后重新测量，避免每帧读 clientWidth 触发同步布局 */
   private resizeDirty = true;
   private contextLost = false;
+  private running = false;
+  private offscreen = false;
+  private contentSkipped = false;
 
   // 当前值与目标值（平滑滑移）
   private cur: Required<Omit<OrbParams, "css">> & { swirl: number; voice: number; wake: number } = {
@@ -148,7 +153,8 @@ export class SoulOrb {
   private reducedMotion = false;
 
   constructor(private canvas: HTMLCanvasElement) {
-    this.reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    this.motionMql = window.matchMedia("(prefers-reduced-motion: reduce)");
+    this.reducedMotion = this.motionMql.matches;
     const gl = canvas.getContext("webgl", { alpha: true, antialias: true, premultipliedAlpha: true });
     if (!gl) return;
     this.gl = gl;
@@ -159,10 +165,25 @@ export class SoulOrb {
       this.detach();
       return;
     }
+    this.motionMql.addEventListener("change", this.handleMotionChange);
+    document.addEventListener("visibilitychange", this.handleVisibilityChange);
+    canvas.addEventListener("contentvisibilityautostatechange", this.handleContentVisibilityChange);
     this.ro = new ResizeObserver(() => {
       this.resizeDirty = true;
     });
     this.ro.observe(canvas);
+    if ("IntersectionObserver" in window) {
+      this.io = new IntersectionObserver(
+        (entries) => {
+          const entry = entries.at(-1);
+          if (!entry) return;
+          this.offscreen = !entry.isIntersecting;
+          this.syncLoop();
+        },
+        { rootMargin: "100px" },
+      );
+      this.io.observe(canvas);
+    }
   }
 
   /** 编译着色器、建 program/buffer。初始化与上下文恢复共用。 */
@@ -233,14 +254,29 @@ export class SoulOrb {
   private detach(): void {
     this.canvas.removeEventListener("webglcontextlost", this.handleContextLost);
     this.canvas.removeEventListener("webglcontextrestored", this.handleContextRestored);
+    this.canvas.removeEventListener("contentvisibilityautostatechange", this.handleContentVisibilityChange);
+    document.removeEventListener("visibilitychange", this.handleVisibilityChange);
+    this.motionMql?.removeEventListener("change", this.handleMotionChange);
   }
+
+  private handleMotionChange = (e: MediaQueryListEvent): void => {
+    this.reducedMotion = e.matches;
+  };
+
+  private handleVisibilityChange = (): void => {
+    this.syncLoop();
+  };
+
+  private handleContentVisibilityChange = (e: Event): void => {
+    this.contentSkipped = Boolean((e as Event & { skipped?: boolean }).skipped);
+    this.syncLoop();
+  };
 
   private handleContextLost = (e: Event): void => {
     // 必须 preventDefault，浏览器才会在资源恢复后派发 restored
     e.preventDefault();
     this.contextLost = true;
-    if (this.raf) cancelAnimationFrame(this.raf);
-    this.raf = 0;
+    this.pauseLoop();
   };
 
   private handleContextRestored = (): void => {
@@ -248,7 +284,7 @@ export class SoulOrb {
     if (!this.gl) return;
     this.release();
     this.resizeDirty = true;
-    if (this.build()) this.start();
+    if (this.build()) this.syncLoop();
   };
 
   get webgl(): boolean {
@@ -268,23 +304,50 @@ export class SoulOrb {
     this.target.voice = Math.min(1, this.target.voice + 0.45);
   }
 
-  start(): void {
-    if (!this.gl || this.contextLost || this.raf) return;
+  private pauseLoop(): void {
+    if (this.raf) cancelAnimationFrame(this.raf);
+    this.raf = 0;
+  }
+
+  /** 根据标签页可见性、视口交叉与 content-visibility 自动暂停/恢复 WebGL 渲染循环。 */
+  private syncLoop(): void {
+    const shouldRender =
+      this.running &&
+      Boolean(this.gl) &&
+      !this.contextLost &&
+      !document.hidden &&
+      !this.offscreen &&
+      !this.contentSkipped;
+
+    if (!shouldRender) {
+      this.pauseLoop();
+      return;
+    }
+    if (this.raf) return;
     this.last = performance.now();
     const loop = (t: number) => {
       this.raf = 0;
-      if (!this.gl || this.contextLost) return;
+      if (!this.gl || this.contextLost || !this.running || document.hidden || this.offscreen || this.contentSkipped) {
+        return;
+      }
       this.frame(t);
       this.raf = requestAnimationFrame(loop);
     };
     this.raf = requestAnimationFrame(loop);
   }
 
+  start(): void {
+    this.running = true;
+    this.syncLoop();
+  }
+
   dispose(): void {
-    if (this.raf) cancelAnimationFrame(this.raf);
-    this.raf = 0;
+    this.running = false;
+    this.pauseLoop();
     this.ro?.disconnect();
     this.ro = null;
+    this.io?.disconnect();
+    this.io = null;
     this.detach();
     this.release();
     // 不主动调 WEBGL_lose_context：StrictMode 双挂载会复用同一个 canvas/context，

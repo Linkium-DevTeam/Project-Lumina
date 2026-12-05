@@ -22,12 +22,13 @@ interface NodeEnv {
 const MAX_BODY_BYTES = 65536;
 
 const SECURITY_HEADERS: Record<string, string> = {
-  // 注意：embed.html 需要被第三方站点 iframe 嵌入，故不设 X-Frame-Options
+  // 注意：embed.html 需要被第三方站点 iframe 嵌入，故不设 X-Frame-Options 或 frame-ancestors
   "Content-Security-Policy":
     // img-src 允许 data:——favicon 与内联 SVG 图标走的是 data URI
-    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; media-src 'self' blob:; connect-src 'self'",
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'",
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
+  "Permissions-Policy": "camera=(), geolocation=(), microphone=()",
 };
 
 /** 组装 Hono 应用（与监听端口解耦，便于测试与复用）。 */
