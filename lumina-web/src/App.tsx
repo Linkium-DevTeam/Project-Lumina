@@ -256,6 +256,7 @@ export default function App() {
           turns={turns}
           care={care}
           speakingIndex={speakingIndex}
+          includeMemories
           onSpeak={handlers.onSpeak}
           onUserTurn={handlers.onUserTurn}
           onAssistantDelta={handlers.onAssistantDelta}
@@ -274,6 +275,9 @@ export default function App() {
       <Settings
         id={settingsId}
         open={settingsOpen}
+        turns={turns}
+        moods={marks}
+        nickname={nickname}
         onClose={() => setSettingsOpen(false)}
         onChanged={refreshMoods}
       />

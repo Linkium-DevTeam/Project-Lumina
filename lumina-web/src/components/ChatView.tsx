@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useId, useRef, useState } from "react";
-import { chatStream, type CareInfo, type ChatTurn, type TurnMode, type UsageInfo } from "../lib/api.js";
+import { chatStream, store, type CareInfo, type ChatTurn, type TurnMode, type UsageInfo } from "../lib/api.js";
 import {
   copyToClipboard,
   isImeComposing,
@@ -31,6 +31,8 @@ interface Props {
   onEditLastUser: (text: string) => void;
   onStateChange: (s: OrbState) => void;
   onError: (msg: string) => void;
+  /** 是否注入本地「记忆便签」（主站启用，嵌入端不启用） */
+  includeMemories?: boolean;
 }
 
 const SOURCE_BADGE: Record<string, string> = {
@@ -311,6 +313,7 @@ export default function ChatView({
   onEditLastUser,
   onStateChange,
   onError,
+  includeMemories = false,
 }: Props) {
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
@@ -444,6 +447,7 @@ export default function ChatView({
           },
           ac.signal,
           mode,
+          includeMemories ? store.activeMemories() : undefined,
         );
       } catch {
         // 用户中止 / 流读取中断：错误已由 onError 或中止语义处理，这里只负责复位
@@ -455,7 +459,7 @@ export default function ChatView({
         onStateChange("idle");
       }
     },
-    [flushDelta, onAssistantCare, onAssistantDone, onAssistantMood, onError, onStateChange, queueDelta],
+    [flushDelta, includeMemories, onAssistantCare, onAssistantDone, onAssistantMood, onError, onStateChange, queueDelta],
   );
 
   function send() {

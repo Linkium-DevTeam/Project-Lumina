@@ -505,4 +505,28 @@ describe("lumina api", () => {
     );
     expect(after.data.logs.length).toBe(0);
   });
+
+  it("个人记忆便签：合法 memories 注入系统提示词，非法格式被拒", async () => {
+    const badType = await api("POST", "/api/v1/chat", {
+      message: "hi",
+      memories: "not-an-array",
+    });
+    expect(badType.status).toBe(400);
+
+    const tooLong = await api("POST", "/api/v1/chat", {
+      message: "hi",
+      memories: ["a".repeat(101)],
+    });
+    expect(tooLong.status).toBe(400);
+
+    const { buildSystemPrompt } = await import("../src/persona.js");
+    const prompt = buildSystemPrompt("旅人", [], {
+      turnCount: 1,
+      hour: 23,
+      memories: ["养了一只猫", "睡前不想听大道理"],
+    });
+    expect(prompt).toContain("TA希望你记住的小事");
+    expect(prompt).toContain("- 养了一只猫");
+    expect(prompt).toContain("- 睡前不想听大道理");
+  });
 });

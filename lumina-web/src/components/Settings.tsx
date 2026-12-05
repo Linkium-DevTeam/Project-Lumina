@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { api, ApiError, type KeyDto, type PoolStatusDto, type ProviderDto } from "../lib/api.js";
+import { api, ApiError, type ChatTurn, type KeyDto, type Mood, type PoolStatusDto, type ProviderDto } from "../lib/api.js";
 import { useModalDialog } from "../lib/useModal.js";
 import { closeTopLayer } from "../lib/webPlatform.js";
 import { IconX } from "./icons.js";
@@ -7,25 +7,30 @@ import AboutSection from "./settings/AboutSection.js";
 import AidSection from "./settings/AidSection.js";
 import ConnectionSection from "./settings/ConnectionSection.js";
 import KeysSection from "./settings/KeysSection.js";
+import MemorySection from "./settings/MemorySection.js";
 import VoiceSection from "./settings/VoiceSection.js";
 import { Divider, type Act } from "./settings/ui.js";
 
 interface Props {
   id: string;
   open: boolean;
+  turns: ChatTurn[];
+  moods: Array<Mood & { at: string }>;
+  nickname: string;
   onClose: () => void;
   onChanged: () => void; // 互助状态/钥匙变化后通知父级刷新
 }
 
-type SettingsTab = "keys" | "voice" | "about";
+type SettingsTab = "keys" | "memory" | "voice" | "about";
 
 const TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
   { id: "keys", label: "互助与钥匙" },
+  { id: "memory", label: "记忆与存档" },
   { id: "voice", label: "声音与朗读" },
   { id: "about", label: "连接与关于" },
 ];
 
-export default function Settings({ id, open, onClose, onChanged }: Props) {
+export default function Settings({ id, open, turns, moods, nickname, onClose, onChanged }: Props) {
   const [activeTab, setActiveTab] = useState<SettingsTab>("keys");
   const [keys, setKeys] = useState<KeyDto[]>([]);
   const [providers, setProviders] = useState<ProviderDto[]>([]);
@@ -37,11 +42,13 @@ export default function Settings({ id, open, onClose, onChanged }: Props) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const tabRefs = useRef<Record<SettingsTab, HTMLButtonElement | null>>({
     keys: null,
+    memory: null,
     voice: null,
     about: null,
   });
   const panelRefs = useRef<Record<SettingsTab, HTMLDivElement | null>>({
     keys: null,
+    memory: null,
     voice: null,
     about: null,
   });
@@ -243,6 +250,19 @@ export default function Settings({ id, open, onClose, onChanged }: Props) {
                 afterChange={afterChange}
                 onToast={showNotice}
               />
+            </div>
+          </div>
+
+          <div
+            ref={(el) => {
+              panelRefs.current.memory = el;
+            }}
+            role="tabpanel"
+            aria-labelledby={`${tabPrefix}-tab-memory`}
+            hidden={activeTab !== "memory" ? ("until-found" as unknown as boolean) : undefined}
+          >
+            <div className="px-5 py-5 pb-safe">
+              <MemorySection turns={turns} moods={moods} nickname={nickname} onToast={showNotice} />
             </div>
           </div>
 

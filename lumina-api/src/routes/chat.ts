@@ -20,6 +20,8 @@ export const chatLimiter = new RateLimiter(20, 8); // 每分钟 20 条，突发 
 
 const MAX_MESSAGE = 4000;
 const MAX_HISTORY = 16;
+const MAX_MEMORIES = 8;
+const MAX_MEMORY_LEN = 100;
 
 /**
  * append：普通新消息
@@ -33,6 +35,7 @@ interface ChatBody {
   history: Array<{ role: "user" | "assistant"; content: string }>;
   provider?: string;
   mode: TurnMode;
+  memories?: string[];
 }
 
 interface RawChatBody {
@@ -40,6 +43,7 @@ interface RawChatBody {
   history?: unknown;
   provider?: unknown;
   mode?: unknown;
+  memories?: unknown;
 }
 
 function parseBody(raw: unknown): ChatBody {
@@ -83,7 +87,23 @@ function parseBody(raw: unknown): ChatBody {
     }
     history.push({ role: item.role, content: item.content });
   }
-  return { message, history, provider, mode };
+
+  let memories: string[] | undefined;
+  if (b.memories !== undefined) {
+    if (!Array.isArray(b.memories)) throw Errors.badRequest("memories 格式非法");
+    memories = [];
+    for (const m of b.memories.slice(0, MAX_MEMORIES)) {
+      if (typeof m !== "string") throw Errors.badRequest("memories 格式非法");
+      const clean = m.replace(/[\r\n]+/g, " ").trim();
+      if (!clean) continue;
+      if (clean.length > MAX_MEMORY_LEN) {
+        throw Errors.badRequest(`单条记忆最长 ${MAX_MEMORY_LEN} 字符`);
+      }
+      memories.push(clean);
+    }
+  }
+
+  return { message, history, provider, mode, memories };
 }
 
 async function buildMessages(
@@ -91,6 +111,7 @@ async function buildMessages(
   nickname: string,
   history: ChatBody["history"],
   message: string,
+  memories?: string[],
 ): Promise<ChatMessage[]> {
   const recentMoods = (await store.recentMoods(userId, 3)).filter(isEmotion);
 
@@ -100,6 +121,7 @@ async function buildMessages(
       content: buildSystemPrompt(nickname, recentMoods, {
         turnCount: Math.floor(history.length / 2) + 1,
         hour: new Date().getHours(),
+        memories,
       }),
     },
     ...history.map((h) => ({ role: h.role, content: h.content }) as ChatMessage),
@@ -124,7 +146,7 @@ interface PreparedTurn {
 async function prepareTurn(userId: number, nickname: string, body: ChatBody): Promise<PreparedTurn> {
   if (body.mode === "append") {
     return {
-      messages: await buildMessages(userId, nickname, body.history, body.message),
+      messages: await buildMessages(userId, nickname, body.history, body.message, body.memories),
       userLogId: null,
       staleIds: [],
       content: body.message,
@@ -143,7 +165,13 @@ async function prepareTurn(userId: number, nickname: string, body: ChatBody): Pr
 
   return {
     // 历史必须在删除旧回复之前取：它描述的是"这条提问之前"的上下文
-    messages: await buildMessages(userId, nickname, await store.historyBefore(userId, lastUser.id, MAX_HISTORY), content),
+    messages: await buildMessages(
+      userId,
+      nickname,
+      await store.historyBefore(userId, lastUser.id, MAX_HISTORY),
+      content,
+      body.memories,
+    ),
     userLogId: lastUser.id,
     staleIds,
     content,

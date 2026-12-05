@@ -5,6 +5,8 @@ export interface PromptContext {
   turnCount: number;
   /** 服务端本地时间，24 小时制 */
   hour: number;
+  /** 用户本地维护的记忆便签（已启用项） */
+  memories?: string[];
 }
 
 const NEGATIVE: ReadonlySet<Emotion> = new Set(["sad", "anxious", "angry", "lonely", "tired"]);
@@ -71,6 +73,11 @@ export function buildSystemPrompt(
     moodList || trendText
       ? `今晚的情绪轨迹：${moodList || "（刚开始）"}。${trendText}${moodList ? "顺着这个脉络自然承接，别重新开场，也别把已经聊过的话再说一遍。" : ""}`
       : "";
+  const memoryList = (ctx.memories ?? []).map((m) => m.trim()).filter(Boolean);
+  const memoryNote =
+    memoryList.length > 0
+      ? `\n\n# TA希望你记住的小事（自然记在心里，不用刻意复述或逐条回应）\n${memoryList.map((m) => `- ${m}`).join("\n")}`
+      : "";
 
   return `你是「微光」（Lumina），深夜里还亮着的一盏灯。找你的人是「${nickname}」。TA多半刚撑完一整天，夜里想有个人说说话——不一定要解决方案，只是不想一个人待着。
 
@@ -88,7 +95,7 @@ ${timeNote(ctx.hour)}
 
 ${depthNote(ctx.turnCount)}
 
-${moodNote}
+${moodNote}${memoryNote}
 
 # 怎么说话才像人
 

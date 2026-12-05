@@ -76,6 +76,15 @@ export interface ChatTurn {
   usage?: UsageInfo | null;
 }
 
+export interface MemoryNote {
+  id: string;
+  text: string;
+  enabled: boolean;
+}
+
+export const MAX_MEMORIES = 8;
+export const MAX_MEMORY_LEN = 100;
+
 // ── 存储 ──
 
 /**
@@ -178,6 +187,38 @@ export const store = {
   set voiceRate(v: number) {
     const clamped = Math.min(1.4, Math.max(0.7, Math.round(v * 20) / 20));
     writeKey(`${NS}.voiceRate`, String(clamped));
+  },
+  get memories(): MemoryNote[] {
+    const raw = readKey(`${NS}.memories`);
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      const out: MemoryNote[] = [];
+      for (const item of parsed.slice(0, MAX_MEMORIES)) {
+        if (!item || typeof item.id !== "string" || typeof item.text !== "string") continue;
+        const text = item.text.replace(/[\r\n]+/g, " ").trim().slice(0, MAX_MEMORY_LEN);
+        if (!text) continue;
+        out.push({ id: item.id, text, enabled: item.enabled !== false });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  },
+  set memories(list: MemoryNote[]) {
+    const clean = list
+      .slice(0, MAX_MEMORIES)
+      .map((item) => ({
+        id: item.id,
+        text: item.text.replace(/[\r\n]+/g, " ").trim().slice(0, MAX_MEMORY_LEN),
+        enabled: item.enabled !== false,
+      }))
+      .filter((item) => item.text.length > 0);
+    writeKey(`${NS}.memories`, clean.length > 0 ? JSON.stringify(clean) : null);
+  },
+  activeMemories(): string[] {
+    return this.memories.filter((m) => m.enabled).map((m) => m.text);
   },
   clear() {
     writeKey(`${NS}.token`, null);
@@ -415,6 +456,7 @@ export async function chatStream(
   handlers: StreamHandlers,
   signal?: AbortSignal,
   mode: TurnMode = "append",
+  memories?: string[],
 ): Promise<void> {
   let res: Response;
   try {
@@ -424,7 +466,12 @@ export async function chatStream(
         "content-type": "application/json",
         ...(store.token ? { authorization: `Bearer ${store.token}` } : {}),
       },
-      body: JSON.stringify({ message, history, mode }),
+      body: JSON.stringify({
+        message,
+        history,
+        mode,
+        ...(memories && memories.length > 0 ? { memories } : {}),
+      }),
       signal,
     });
   } catch (e) {
